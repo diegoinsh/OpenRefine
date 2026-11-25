@@ -2078,6 +2078,14 @@ public class BatchExtractionManager {
                                     if (obj != null && !obj.trim().isEmpty()) {
                                         signal.object = obj.trim();
                                     }
+                                    // 文种（grounding 引擎的页级规则派生结果）：
+                                    // 无抬头证照类页没有题名，只有文种能作为分件候选。
+                                    // ollama 引擎的页级结果不含该键，signal.docType 保持 null，
+                                    // 请求体不变。
+                                    String docType = vals.get("doc_type");
+                                    if (docType != null && !docType.trim().isEmpty()) {
+                                        signal.docType = docType.trim();
+                                    }
                                 }
                                 itemSignals.add(signal);
                             }
@@ -2106,7 +2114,7 @@ public class BatchExtractionManager {
                                 ruleOnly = false;
                                 decision = "llm 模式：只走模型";
                             } else {
-                                String reason = hybridFallbackReason(itemIndexes,
+                                String reason = hybridFallbackReason(itemIndexes, itemTitles,
                                         pageConfidences, rulePieces.size(), itemIndexes.size());
                                 ruleOnly = reason == null;
                                 decision = ruleOnly ? "规则可用，不调模型" : "回落模型（" + reason + "）";
@@ -2120,7 +2128,30 @@ public class BatchExtractionManager {
                                             : String.format("%.2f", itemIndexes.size() / (double) rulePieces.size()),
                                     ruleMs, decision);
                             if (ruleOnly) {
-                                pieces = mapToVolumeIndexes(rulePieces, itemIndexes, unit);
+                                // 规则已定边界，再由 AIMP 补两项规则产物：题名规范化
+                                // （纸面标题→著录名）与三级材料类别归桶。边界必须原样返回；
+                                // 接口异常或件数被改动时保留规则分件结果（这两项本来就缺，
+                                // 不能因后处理丢件）。
+                                List<TitleSplitter.Piece> enriched = rulePieces;
+                                if (rulePieces != null && !rulePieces.isEmpty()) {
+                                    try {
+                                        AimpLlmClient.SplitResult post = client.splitVolumePieces(
+                                                itemTitles, itemParties, firstPartyRoles(pageValues),
+                                                task.archiveCategory, task.archiveSubCategory,
+                                                itemSignals, fourLevelSplit, rulePieces);
+                                        if (post.success && post.pieces.size() == rulePieces.size()) {
+                                            enriched = post.pieces;
+                                        } else {
+                                            logger.warn("卷 {} 规则分件后处理不可用（{}，返回 {} 件 / 规则 {} 件），保留规则结果",
+                                                    unit.name, post.reason,
+                                                    post.pieces.size(), rulePieces.size());
+                                        }
+                                    } catch (Exception e) {
+                                        logger.warn("卷 {} 规则分件后处理调用失败（{}），保留规则结果",
+                                                unit.name, e.toString());
+                                    }
+                                }
+                                pieces = mapToVolumeIndexes(enriched, itemIndexes, unit);
                             } else {
                                 long tLlm0 = System.nanoTime();
                                 AimpLlmClient.SplitResult split = client.splitVolumePieces(
@@ -2188,6 +2219,10 @@ public class BatchExtractionManager {
                             // 件题名按编目口径清洗（只动尾部：纯数字角标、尾部括号补注）。
                             // 此时分件边界已定，清洗只改输出题名，不再回头影响并件判断。
                             cleanPieceTitles(pieces);
+                            // 件名按页级文种补强：纸面题名常是残片（「陆拾」「存款」「账号」
+                            // 「卷内目录」），文种是规则派生的完整类别。只在件首页 doc_type 有
+                            // 具体值时替换；ollama 引擎不返回 doc_type，此处不改动任何既有件名。
+                            applyDocTypeTitles(pieces, unit, itemIndexes, pageValues);
                             // 规则渲染件题名：grounding 降级分件后，件名由「封面名单 + 页级责任者」
                             // 补方别/当事人（{@link PartyTitleComposer}），不依赖模型在题名里写人名；
                             // 生成式引擎分件成功时保持模型题名不变（既有基线逐字节一致）。
@@ -3031,15 +3066,22 @@ public class BatchExtractionManager {
      * 低置信度占比过高，或低置信度 + 规则平均件页数异常大（疑似把多份材料并成一件）。
      */
     static String hybridFallbackReason(List<Integer> itemIndexes,
+                                       List<String> pageTitles,
                                        List<Map<String, Double>> pageConfidences,
                                        int rulePieceCount, int itemPageCount) {
         if (pageConfidences == null || itemIndexes == null || itemIndexes.isEmpty()) return null;
         int scored = 0;
         int low = 0;
-        for (int idx : itemIndexes) {
+        for (int k = 0; k < itemIndexes.size(); k++) {
+            int idx = itemIndexes.get(k);
             Map<String, Double> conf = idx >= 0 && idx < pageConfidences.size()
                     ? pageConfidences.get(idx) : null;
             if (conf == null || conf.get(TitleSplitter.TITLE_KEY) == null) continue;
+            // 题名为空的续页不计入低置信：诉讼档案续页天然没有题名（一页只属于一件，
+            // 续页/落款页本应无题名），把它算成「题名不可信」会虚增低置信率、误判回落。
+            // 判定只针对「抽到了题名、但置信度低」的页，与 r9 的初衷一致。
+            String title = pageTitles != null && k < pageTitles.size() ? pageTitles.get(k) : null;
+            if (title == null || title.trim().isEmpty()) continue;
             scored++;
             if (conf.get(TitleSplitter.TITLE_KEY)
                     < TitleSplitter.MATERIAL_TITLE_CONFIDENCE_THRESHOLD) {
@@ -3065,6 +3107,42 @@ public class BatchExtractionManager {
             if (v != null && !v.trim().isEmpty()) n++;
         }
         return n;
+    }
+
+    /**
+     * 件名按页级文种补强：只在件首页 ``doc_type`` 有具体值时替换纸面题名。
+     *
+     * <p>背景：页级题名抽到的常是纸面残片（0394 实测「陆拾」「存款」「账号」「卷内目录」），
+     * 而 ``doc_type`` 是规则派生的完整文种类别（起诉状/送达回证/询问笔录…），作件名更稳。
+     *
+     * <p>隔离：``doc_type`` 只在 grounding 引擎的页级结果里出现，ollama 不返回该键——
+     * 因此本方法在 ollama 链路下是空操作，既有件名逐字节不变。领域包兜底类
+     * 「其他材料/其他」无区分度，不参与替换。
+     */
+    private static void applyDocTypeTitles(List<TitleSplitter.Piece> pieces,
+                                           UnitScanner.Volume unit,
+                                           List<Integer> itemIndexes,
+                                           List<Map<String, String>> pageValues) {
+        if (pieces == null || pieces.isEmpty() || pageValues == null) return;
+        List<String> docTypeByPage = new ArrayList<>(Collections.nCopies(unit.pages.size(), ""));
+        for (int idx : itemIndexes) {
+            if (idx < 0 || idx >= docTypeByPage.size() || idx >= pageValues.size()) continue;
+            Map<String, String> vals = pageValues.get(idx);
+            if (vals == null) continue;
+            String docType = trimToNull(vals.get("doc_type"));
+            if (docType != null && !"其他材料".equals(docType) && !"其他".equals(docType)) {
+                docTypeByPage.set(idx, docType);
+            }
+        }
+        for (TitleSplitter.Piece p : pieces) {
+            int i = p.startPage - 1;
+            if (i >= 0 && i < docTypeByPage.size()) {
+                String docType = docTypeByPage.get(i);
+                if (!docType.isEmpty()) {
+                    p.title = docType;
+                }
+            }
+        }
     }
 
     /**

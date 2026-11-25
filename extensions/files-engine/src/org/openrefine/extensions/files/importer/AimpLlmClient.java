@@ -29,6 +29,11 @@ public class AimpLlmClient {
     private static final ObjectMapper mapper = new ObjectMapper();
     private static final int CONNECT_TIMEOUT = 30000;
     private static final int READ_TIMEOUT = 120000;
+    /**
+     * 卷级分件的读超时单独放宽：grounding 引擎在共享基座上生成，整卷 90 余页的起点判定
+     * 实测约 137s，按通用 120s 会稳定超时。ollama 引擎本就在 60s 内返回，放宽只是容错。
+     */
+    private static final int SPLIT_READ_TIMEOUT = 300000;
     /** 异步任务状态查询响应较短，单独设置较小的读取超时，避免网络抖动时长时间阻塞 */
     private static final int STATUS_READ_TIMEOUT = 15000;
     /** 健康检查握手请求很小，用较短超时，避免模块未启动时界面长时间干等 */
@@ -585,6 +590,11 @@ public class AimpLlmClient {
         public String pageType;
         /** 对象：法院文书的相对人（受送达人/受传唤人/被询问人/被执行人…），分件金标准第三项 */
         public String object;
+        /**
+         * 页级文种（grounding 引擎的规则派生结果，如「居民身份证」）。
+         * ollama 引擎的页级结果没有该字段，恒为 null——不写进请求体，请求与改造前一致。
+         */
+        public String docType;
     }
 
     /**
@@ -598,6 +608,23 @@ public class AimpLlmClient {
                                          String partyRoles, String archiveCategory,
                                          String archiveSubCategory,
                                          List<PageSignal> pageSignals, boolean fourLevelSplit) {
+        return splitVolumePieces(pageTitles, pageParties, partyRoles, archiveCategory,
+                archiveSubCategory, pageSignals, fourLevelSplit, null);
+    }
+
+    /**
+     * 带既定件边界的重载。
+     *
+     * <p>{@code givenPieces} 非空时服务端跳过卷级 LLM 分件，只用这批边界做规则后处理
+     * （题名规范化 + 三级材料类别归桶）。规则分件（splitMode=rule/hybrid）后用它补齐
+     * ollama 分支本来就有的两项产物——grounding 引擎不提供卷级分件，不走这条路，
+     * 这两项在后处理里就一直是空的。
+     */
+    public SplitResult splitVolumePieces(List<String> pageTitles, List<String> pageParties,
+                                         String partyRoles, String archiveCategory,
+                                         String archiveSubCategory,
+                                         List<PageSignal> pageSignals, boolean fourLevelSplit,
+                                         List<TitleSplitter.Piece> givenPieces) {
         LicenseGate.fromSystemProperties().require(ModuleNames.INFO_EXTRACTION);
 
         SplitResult r = new SplitResult();
@@ -615,6 +642,11 @@ public class AimpLlmClient {
                     PageSignal signal = pageSignals.get(i);
                     if (signal.object != null && !signal.object.trim().isEmpty()) {
                         p.put("object", signal.object.trim());
+                    }
+                    // 文种：只有 grounding 引擎的页级结果才有；为 null/空时不写键，
+                    // 保证 ollama 链路的请求体逐字节不变
+                    if (signal.docType != null && !signal.docType.trim().isEmpty()) {
+                        p.put("doc_type", signal.docType.trim());
                     }
                     if (signal.titleConfidence != null) {
                         p.put("title_confidence", signal.titleConfidence);
@@ -635,10 +667,19 @@ public class AimpLlmClient {
             if (archiveCategory != null) body.put(AimpFields.ARCHIVE_CATEGORY, archiveCategory);
             if (archiveSubCategory != null) body.put(AimpFields.ARCHIVE_SUB_CATEGORY, archiveSubCategory);
             if (fourLevelSplit) body.put("four_level_split", true);
+            if (givenPieces != null && !givenPieces.isEmpty()) {
+                ArrayNode givenNode = body.putArray("pieces");
+                for (TitleSplitter.Piece p : givenPieces) {
+                    if (p == null || p.startPage <= 0) continue;
+                    ObjectNode pn = givenNode.addObject();
+                    pn.put(AimpFields.START, p.startPage);
+                    pn.put(AimpFields.TITLE, p.title == null ? "" : p.title);
+                }
+            }
 
             AimpTransport.Response response = transport.execute(AimpTransport.Request.postJson(
                     AimpEndpoints.EXTRACT_SPLIT_PIECES, body.toString(), "application/json; charset=UTF-8",
-                    CONNECT_TIMEOUT, READ_TIMEOUT));
+                    CONNECT_TIMEOUT, SPLIT_READ_TIMEOUT));
             if (response.status() == 200) {
                 JsonNode json = mapper.readTree(response.text());
                 r.success = json.path(AimpFields.SUCCESS).asBoolean(false);

@@ -280,6 +280,9 @@ public class TypoChecker {
             context.put("task", "typo_check_batch");
             context.put("field_name", columnName);
             context.put("batch_size", values.size());
+            // 原文条目直传给上游：grounding 引擎按 proofread 专用契约校对，
+            // 不再需要从提示词里反解（旧调用方仍按 prompt 解析兜底）。
+            context.put("items", itemsArray);
 
             LlmAnalyzeResult analyzeResult = aimpClient.llmAnalyze(prompt, context, "json");
 
