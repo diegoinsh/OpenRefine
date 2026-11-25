@@ -2140,7 +2140,18 @@ public class BatchExtractionManager {
                                                 task.archiveCategory, task.archiveSubCategory,
                                                 itemSignals, fourLevelSplit, rulePieces);
                                         if (post.success && post.pieces.size() == rulePieces.size()) {
-                                            enriched = post.pieces;
+                                            // 只回填 AIMP 真能产出的三样（规范题名 + 三级材料类别），
+                                            // 其余字段（方别/当事人/卷内页号）必须保留规则分件的原值：
+                                            // AIMP 看不到这些，用它的 Piece 整体替换会把这些列清空。
+                                            for (int k = 0; k < rulePieces.size(); k++) {
+                                                TitleSplitter.Piece origin = rulePieces.get(k);
+                                                TitleSplitter.Piece tagged = post.pieces.get(k);
+                                                if (tagged.title != null && !tagged.title.isEmpty()) {
+                                                    origin.title = tagged.title;
+                                                }
+                                                origin.level3Title = tagged.level3Title;
+                                                origin.level3Source = tagged.level3Source;
+                                            }
                                         } else {
                                             logger.warn("卷 {} 规则分件后处理不可用（{}，返回 {} 件 / 规则 {} 件），保留规则结果",
                                                     unit.name, post.reason,
