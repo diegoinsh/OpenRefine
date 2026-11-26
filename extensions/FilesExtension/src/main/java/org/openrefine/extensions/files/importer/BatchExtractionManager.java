@@ -454,19 +454,6 @@ public class BatchExtractionManager {
          */
         private final Map<String, Map<String, Set<Integer>>> roleNamePieces = new LinkedHashMap<>();
         /**
-         * 卷级「原告」列的角色归并顺序：取**第一个非空角色**的名单，不跨角色并集。
-         * 二审卷的「上诉人」可能原本是被告，与原审原告并到一列会把双方混起来；
-         * 故优先原审角色，取不到才退回上诉人称谓。口径见
-         * docs/design/party-role-extraction-design.md 3.4；调整口径只改这两张表。
-         */
-        private static final List<String> PLAINTIFF_ROLE_ORDER = Arrays.asList(
-                "公诉机关", "自诉人", "原告", "原审原告", "上诉人", "申请执行人", "申请人");
-        /** 卷级「被告」列的角色归并顺序，规则同 {@link #PLAINTIFF_ROLE_ORDER} */
-        private static final List<String> DEFENDANT_ROLE_ORDER = Arrays.asList(
-                "被告人", "被告", "原审被告", "被上诉人", "被申请执行人", "被执行人");
-        /** 卷级「第三人」列：直接取角色栏的「第三人」名单（第三人通常单列，无需多角色归并） */
-        private static final List<String> THIRD_ROLE_ORDER = Collections.singletonList("第三人");
-        /**
          * 卷级「代理人」列：取第一个非空代理人类角色的名单，不跨角色并集。
          *
          * <p>代理人不在卷级当事人名单里（其来源是 AIMP 独立结果键 {@code agent_roles}），
@@ -2136,7 +2123,7 @@ public class BatchExtractionManager {
                                 if (rulePieces != null && !rulePieces.isEmpty()) {
                                     try {
                                         AimpLlmClient.SplitResult post = client.splitVolumePieces(
-                                                itemTitles, itemParties, firstPartyRoles(pageValues),
+                                                itemTitles, itemParties, normalizedPartyRoles(pageValues),
                                                 task.archiveCategory, task.archiveSubCategory,
                                                 itemSignals, fourLevelSplit, rulePieces);
                                         if (post.success && post.pieces.size() == rulePieces.size()) {
@@ -2166,7 +2153,7 @@ public class BatchExtractionManager {
                             } else {
                                 long tLlm0 = System.nanoTime();
                                 AimpLlmClient.SplitResult split = client.splitVolumePieces(
-                                        itemTitles, itemParties, firstPartyRoles(pageValues),
+                                        itemTitles, itemParties, normalizedPartyRoles(pageValues),
                                         task.archiveCategory, task.archiveSubCategory,
                                         itemSignals, fourLevelSplit);
                                 long llmMs = (System.nanoTime() - tLlm0) / 1_000_000;
@@ -2951,6 +2938,81 @@ public class BatchExtractionManager {
     }
 
     /** 卷宗封面页抽到的原/被告名单（JSON 字符串）：整卷只有封面页带该字段，取第一个非空值。 */
+    /**
+     * 卷级「原告」列的角色归并顺序：取**第一个非空角色**的名单，不跨角色并集。
+     * 二审卷的「上诉人」可能原本是被告，与原审原告并到一列会把双方混起来；
+     * 故优先原审角色，取不到才退回上诉人称谓。口径见
+     * docs/design/party-role-extraction-design.md 3.4；调整口径只改这两张表。
+     */
+    private static final List<String> PLAINTIFF_ROLE_ORDER = Arrays.asList(
+            "公诉机关", "自诉人", "原告", "原审原告", "上诉人", "申请执行人", "申请人");
+    /** 卷级「被告」列的角色归并顺序，规则同 {@link #PLAINTIFF_ROLE_ORDER} */
+    private static final List<String> DEFENDANT_ROLE_ORDER = Arrays.asList(
+            "被告人", "被告", "原审被告", "被上诉人", "被申请执行人", "被执行人");
+    /** 卷级「第三人」列：直接取角色栏的「第三人」名单（第三人通常单列，无需多角色归并） */
+    private static final List<String> THIRD_ROLE_ORDER = Collections.singletonList("第三人");
+
+    /**
+     * 卷级当事人名单按「原告 / 被告 / 第三人」归一后下传 AIMP。
+     *
+     * <p>AIMP 归桶用的客户词表里方别只有原告、被告、第三人三种；二审卷封面上的原始角色名
+     * 却是「上诉人 / 被上诉人」。不归一时，按方别分叉的词条（律师执业证、营业执照这类身份证
+     * 明）会因 {@code '被上诉人' != '被告'} 选不中三级类别而留空，而唯一类别的文种不受影响
+     * ——表现为"只有证照件的材料类别空着"。</p>
+     *
+     * <p>归并顺序复用件级「原告 / 被告」列的同一组常量，不另立一套口径。</p>
+     */
+    private static String normalizedPartyRoles(List<Map<String, String>> pageValues) {
+        String raw = firstPartyRoles(pageValues);
+        if (raw == null) return null;
+        try {
+            JsonNode root = mapper.readTree(raw);
+            if (root == null || !root.isObject()) return raw;
+            ObjectNode out = mapper.createObjectNode();
+            mergeRoleNames(root, out, "原告", PLAINTIFF_ROLE_ORDER);
+            mergeRoleNames(root, out, "被告", DEFENDANT_ROLE_ORDER);
+            mergeRoleNames(root, out, "第三人", THIRD_ROLE_ORDER);
+            // 三方之外的角色原样保留：AIMP 只按名单成员名认方别，多余键不参与归桶，
+            // 但保留可避免影响其它按角色名做的判定。
+            java.util.Iterator<Map.Entry<String, JsonNode>> it = root.fields();
+            while (it.hasNext()) {
+                Map.Entry<String, JsonNode> e = it.next();
+                String role = e.getKey();
+                if (out.has(role) || PLAINTIFF_ROLE_ORDER.contains(role)
+                        || DEFENDANT_ROLE_ORDER.contains(role) || THIRD_ROLE_ORDER.contains(role)) {
+                    continue;
+                }
+                out.set(role, e.getValue());
+            }
+            return mapper.writeValueAsString(out);
+        } catch (Exception e) {
+            logger.debug("卷级当事人名单归一失败，沿用原值：{}", e.toString());
+            return raw;
+        }
+    }
+
+    /** 把 order 里各角色名下的姓名合并去重后写入 target 键（保持出现顺序）。 */
+    private static void mergeRoleNames(JsonNode root, ObjectNode out, String target,
+                                       List<String> order) {
+        java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>();
+        JsonNode existing = out.get(target);
+        if (existing != null && existing.isArray()) {
+            for (JsonNode n : existing) names.add(n.asText(""));
+        }
+        for (String role : order) {
+            JsonNode arr = root.get(role);
+            if (arr == null || !arr.isArray()) continue;
+            for (JsonNode n : arr) {
+                String name = n.asText("").trim();
+                if (!name.isEmpty()) names.add(name);
+            }
+        }
+        if (!names.isEmpty()) {
+            ArrayNode a = out.putArray(target);
+            for (String n : names) a.add(n);
+        }
+    }
+
     private static String firstPartyRoles(List<Map<String, String>> pageValues) {
         if (pageValues == null) return null;
         for (Map<String, String> values : pageValues) {
