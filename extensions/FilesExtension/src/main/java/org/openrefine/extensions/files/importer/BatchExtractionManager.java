@@ -1351,6 +1351,108 @@ public class BatchExtractionManager {
         applyTitleConstraints(values);
     }
 
+    /** 机关/公司/机构名的特征词：责任者对齐时不按个人姓名的前缀规则纠错 */
+    private static final List<String> ORGANIZATION_WORDS = Arrays.asList(
+            "公司", "法院", "检察院", "公安局", "分局", "派出所", "委员会", "事务所",
+            "银行", "政府", "街道", "社区", "医院", "学校", "大学", "学院", "研究院",
+            "研究所", "协会", "基金会", "中心", "大队", "支队", "办公室", "管理局",
+            "管理处", "局", "厅", "部", "委");
+
+    /**
+     * 卷级当事人名单（责任者对齐的对照表）：角色栏各角色的姓名 + 各页规范化后的当事人。
+     *
+     * <p>只用于「个人姓名补漏字」，不改变当事人列本身。名单是整卷口径，
+     * 故在件循环外算一次。</p>
+     */
+    private static List<String> collectPartyRoster(List<Map<String, String>> pageValues) {
+        java.util.LinkedHashSet<String> roster = new java.util.LinkedHashSet<>();
+        String roles = firstPartyRoles(pageValues);
+        if (roles != null) {
+            try {
+                JsonNode root = mapper.readTree(roles);
+                if (root != null && root.isObject()) {
+                    java.util.Iterator<JsonNode> arrays = root.elements();
+                    while (arrays.hasNext()) {
+                        JsonNode arr = arrays.next();
+                        if (!arr.isArray()) continue;
+                        for (JsonNode node : arr) {
+                            String name = stripPartyRole(node.asText("").trim());
+                            if (!name.isEmpty() && !isPlaceholderValue(name)) roster.add(name);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                logger.debug("卷级角色名单解析失败，责任者对齐改用页级当事人：{}", e.toString());
+            }
+        }
+        for (Map<String, String> values : pageValues) {
+            if (values == null) continue;
+            String parties = values.get("dangshiren");
+            if (parties == null || parties.trim().isEmpty()) continue;
+            for (String name : normalizePartyNames(parties).split("，")) {
+                if (!name.isEmpty() && !isPlaceholderName(name)) roster.add(name);
+            }
+        }
+        return new ArrayList<>(roster);
+    }
+
+    /**
+     * 责任者按卷级当事人名单纠错：OCR 漏字（手写签名「岳崇」实为「岳崇山」）靠字面自身
+     * 无法发现，而卷级名单里同一人的完整写法是现成的对照。
+     *
+     * <p>纠错条件（全部满足才改）：</p>
+     * <ol>
+     *   <li>该姓名<b>不在</b>名单里——名单内的名字本身就是合法当事人（「张三」与「张三丰」
+     *       同时存在时，「张三」不会被改成「张三丰」）；</li>
+     *   <li>不是机关/公司/机构名——机构写法长短不一，不能用个人姓名的前缀规则去纠；</li>
+     *   <li>名单里以它为<b>前缀</b>的姓名唯一，且长度差 1~2 字——只补漏字，不做任意编辑
+     *       距离匹配，避免把「袁凤仙」「袁凤鸣」这类同姓近名互相并掉。</li>
+     * </ol>
+     * 多条责任者按分隔符逐个处理，保持原顺序。
+     */
+    static String alignResponsibleParty(String responsible, List<String> roster) {
+        if (responsible == null || responsible.trim().isEmpty()
+                || roster == null || roster.isEmpty()) {
+            return responsible;
+        }
+        String[] tokens = PARTY_NAME_SEPARATOR.split(responsible);
+        List<String> aligned = new ArrayList<>(tokens.length);
+        for (String token : tokens) {
+            String name = token == null ? "" : token.trim();
+            if (name.isEmpty()) continue;
+            aligned.add(alignPartyName(name, roster));
+        }
+        return aligned.isEmpty() ? responsible : String.join("，", aligned);
+    }
+
+    private static String alignPartyName(String name, List<String> roster) {
+        if (roster.contains(name)) return name;
+        if (isOrganizationName(name)) return name;
+        String matched = null;
+        for (String other : roster) {
+            int diff = other.length() - name.length();
+            if (diff < 1 || diff > 2) continue;
+            if (!other.startsWith(name)) continue;
+            if (matched != null) return name;   // 多个候补：裁决不了谁的写法是正字，宁可不改
+            matched = other;
+        }
+        return matched == null ? name : matched;
+    }
+
+    /** 机关/公司/机构名：个人姓名极少超过 4 字（复姓 4 字以内），超长或含机构词一律不纠。 */
+    private static boolean isOrganizationName(String name) {
+        if (name.length() >= 5) return true;
+        for (String word : ORGANIZATION_WORDS) {
+            if (name.contains(word)) return true;
+        }
+        return false;
+    }
+
+    /** 名单项是否不是人名（占位符、称谓）：与人名去噪同口径，避免把「原告」当名单项。 */
+    private static boolean isPlaceholderName(String name) {
+        return isPlaceholderValue(name) || PARTY_ROLE_WORDS.contains(name);
+    }
+
     /**
      * 件级取值权威：以**件首页**（标题页）的实际取值，覆盖跨页择优结果中的 题名/文号/责任者。
      *
@@ -2306,6 +2408,8 @@ public class BatchExtractionManager {
                         }
                         int pieceNo = 1;
                         long tRow0 = System.nanoTime();
+                        // 卷级当事人名单：件级责任者按它补 OCR 漏字（整卷口径，循环外算一次）
+                        List<String> volumePartyRoster = collectPartyRoster(pageValues);
                         for (TitleSplitter.Piece p : pieces) {
                             List<Map<String, String>> pieceValues =
                                     pageValues.subList(p.startPage - 1, p.endPage);
@@ -2331,6 +2435,13 @@ public class BatchExtractionManager {
                                     p.startPage - 1 < pageValues.size() ? pageValues.get(p.startPage - 1) : null);
                             // 件级最终值：要素先在本级规范化，卷内列与卷级汇总共用同一份值
                             normalizePieceValues(rowValues);
+                            // 责任者 OCR 漏字按卷级当事人名单纠错（「岳崇」→「岳崇山」）；
+                            // 机关/公司名与名单内的合法近名不动（见 alignResponsibleParty）
+                            if (rowValues != null) {
+                                rowValues.put("responsible_party",
+                                        alignResponsibleParty(rowValues.get("responsible_party"),
+                                                volumePartyRoster));
+                            }
                             // 候选页与单元格取值保持一致：带上本件自己的候选，再补上回填进来的卷级要素候选
                             Map<String, List<AimpLlmClient.ElementCandidate>> rowCandidates =
                                     new LinkedHashMap<>(merged.candidates);
