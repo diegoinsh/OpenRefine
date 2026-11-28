@@ -16,6 +16,10 @@ var BatchTitleExtractionMonitor = (function () {
 
   var pollTimer = null;
   var lastRowsAppended = -1;
+  // 上一次刷新时所在的卷序号：用来判断「一卷刚跑完、进入下一卷」的边界。
+  // 后端每完成一卷即 saveProject/登记 completedUnits，故在卷边界重拉项目模型，
+  // 该卷的「四级题名」等结果就能立即显示，而不是等整批结束。
+  var lastVolumeIndex = -1;
   var $banner = null;
   var bannerHideTimer = null;
   var runningDismissed = null;
@@ -727,11 +731,21 @@ var BatchTitleExtractionMonitor = (function () {
           clearDismissedFinal(pid);
           setReadonlyMode(true);
           showBanner('running', data);
-          if (lastRowsAppended !== -1 && data.rowsAppended !== lastRowsAppended) {
-            // 保持页位置并跟随最新行，否则每次刷新都跳回第一页，看不到新抽出的件
+          // 按卷输出：后端每完成一卷就把该卷的卷内/卷级行落盘（saveProject），
+          // 这里在「卷序号前进」的边界重拉项目模型，让刚完成那一卷的「四级题名」
+          // 等结果立即可见；否则浏览器数据模型只在整批 DONE 时才 reinitialize，
+          // 运行中 refreshDataTable 看不到服务端新增的行（表现为要等整批跑完）。
+          var vi = (typeof data.volumeIndex === 'number') ? data.volumeIndex : -1;
+          if (lastVolumeIndex !== -1 && vi > lastVolumeIndex) {
+            Refine.reinitializeProjectData(function () {
+              refreshDataTable(true);
+            });
+          } else if (lastRowsAppended !== -1 && data.rowsAppended !== lastRowsAppended) {
+            // 同一卷内新增件：轻量刷新，保持页位置并跟随最新行，否则每次刷新都跳回第一页
             refreshDataTable(true);
           }
           lastRowsAppended = data.rowsAppended;
+          lastVolumeIndex = vi;
         } else {
           stop();
           setReadonlyMode(false);
