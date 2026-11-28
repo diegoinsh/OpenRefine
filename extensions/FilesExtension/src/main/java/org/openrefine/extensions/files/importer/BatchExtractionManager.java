@@ -1269,6 +1269,31 @@ public class BatchExtractionManager {
             return false;
         }
 
+        /**
+         * 卷级结案方式缺失时按卷内结案文书的文种补齐（取**最后一件**结案文书，即最终审级）。
+         *
+         * <p>结案方式本应来自封面著录页，但 mock/实际卷面常没有该栏目；页级又因「结案方式
+         * 只能由结案文书承载」的约束不会把正文里的「判决」写进件级。故在卷级汇总时按
+         * 文书类型确定性补齐：判决书→判决、调解书/调解协议→调解、准予撤诉→撤诉。
+         * 只填空值，已有取值不动；普通裁定书（保全/管辖等）不参与，避免误判为结案。</p>
+         */
+        void inferClosingMethod() {
+            String current = volumeElements.get("jiean_fangshi");
+            if (current != null && !current.trim().isEmpty()) return;
+            for (int i = pieceTitles.size() - 1; i >= 0; i--) {
+                String title = pieceTitles.get(i);
+                if (title == null || title.contains("原审")) continue;
+                String method = null;
+                if (title.contains("准予撤诉") || title.contains("撤诉裁定")) method = "撤诉";
+                else if (title.contains("调解书") || title.contains("调解协议")) method = "调解";
+                else if (title.contains("判决书")) method = "判决";
+                if (method != null) {
+                    volumeElements.put("jiean_fangshi", method);
+                    return;
+                }
+            }
+        }
+
         /** 案卷题名要求简练（GB/T 9705—2008 3.1.3.3）：当事人列前 3 位，第 4 位起以「等」概称 */
         private static String abbreviateParties(String parties) {
             String[] names = parties.split("，");
@@ -2238,6 +2263,12 @@ public class BatchExtractionManager {
                                                 if (tagged.title != null && !tagged.title.isEmpty()) {
                                                     origin.title = tagged.title;
                                                 }
+                                                // 四级题名：AIMP 按客户词表 level4_title 映射后的成品名
+                                                // （题名仍是纸面）。为空时保留本地规则渲染结果。
+                                                if (tagged.level4Title != null
+                                                        && !tagged.level4Title.isEmpty()) {
+                                                    origin.level4Title = tagged.level4Title;
+                                                }
                                                 origin.level3Title = tagged.level3Title;
                                                 origin.level3Source = tagged.level3Source;
                                             }
@@ -2344,6 +2375,11 @@ public class BatchExtractionManager {
                             String proceduralLevel = proceduralTrialLevel(pieceTitles(pieces));
                             if (proceduralLevel != null) {
                                 volumeTrialLevel = proceduralLevel;
+                            } else if (volumeTrialLevel == null) {
+                                // 页级审级来自案号代字（民初/民终），grounding 链路常抽不到文号，
+                                // 卷级审级会整体缺失（实测 2158 一审卷审级为空、0287 二审卷正常）。
+                                // 一审立案三件套只由一审法院制作，缺二审证据时据此补「一审」。
+                                volumeTrialLevel = firstInstanceTrialLevel(pieceTitles(pieces));
                             }
                         }
                         if (logger.isInfoEnabled()) {
@@ -3180,11 +3216,18 @@ public class BatchExtractionManager {
         COURT_TITLE_CANON.put("庭审判笔录", "法庭笔录");
         // 物证处理材料（CSV 排序号 29 / Word 第 749 行）；纸面常写作「证物处理单」
         COURT_TITLE_CANON.put("证物处理单", "物证处理材料");
-        // 开庭传票（Word 第 508 行）：纸面标题多为「传票」
-        COURT_TITLE_CANON.put("传票", "开庭传票");
+        // 传票（Word 第 508 行 / l1-catalog level4_title=「传票」，level3=「开庭传票」）：
+        // 纸面标题「传票」本身就是客户四级文种，**不得**改写成三级名「开庭传票」。
         // 执行手续材料（CSV 排序号 26）
         COURT_TITLE_CANON.put("申请执行书", "执行手续材料");
         COURT_TITLE_CANON.put("执行申请书", "执行手续材料");
+        // 公告费收据（l1-catalog level4_title=公告费缴费凭证）
+        COURT_TITLE_CANON.put("公告费收据", "公告费缴费凭证");
+        // 报纸刊登的法院公告（level4_title=公告，level3=开庭公告）
+        COURT_TITLE_CANON.put("人民法院报", "公告");
+        COURT_TITLE_CANON.put("法院公告", "公告");
+        // 律师事务所公函（level4_title=法律服务所函）
+        COURT_TITLE_CANON.put("律师事务所公函", "法律服务所函");
         // 上诉案件移送函（Word 第 713 行）；真值无「存根」变体，去掉括号注记即可
         COURT_TITLE_CANON.put("上诉案件移送函（存根）", "上诉案件移送函");
         // 起诉状（Word 第 62 行「原告张三起诉状」/ CSV 有「起诉状」）；
@@ -3202,7 +3245,42 @@ public class BatchExtractionManager {
     private static final String NON_TAX_RECEIPT = "非税收入一般缴款书";
 
     /**
-     * 件题名规范化（只改题名，不动件边界），用于 grounding 降级分件后的落表。
+     * 页级题名的「残片」口径：表格列名、页脚角标、纯金额/日期等，本身不是文书文种。
+     *
+     * <p>只有这类件名才允许用页级 {@code doc_type} 覆盖——否则会把卷级分件已经规范化好的
+     * 件名（AIMP 的「诉讼费凭证／上级法院退卷函／法庭笔录」，或方别渲染名「被告举证材料」）
+     * 改回纸面原文（「非税收入一般缴款书／开庭审判笔录」）。grounding 链路实测：件名被
+     * doc_type 无差别覆盖是 title exact 从 0.37 掉到 0.20 的主因。
+     */
+    private static final Set<String> DOC_TYPE_FRAGMENT_TITLES = new HashSet<>(Arrays.asList(
+            "序号", "编号", "名称", "户名", "账号", "存款", "金额", "日期", "备注", "摘要",
+            "合计", "小计", "项目", "页码", "签字", "签名", "盖章",
+            "卷内目录", "备考表", "卷底", "证物袋"));
+
+    /** 件名是否为残片（空、列名、纯数字/金额/日期角标、单字）。 */
+    static boolean isFragmentTitle(String title) {
+        if (title == null) return true;
+        String t = title.trim();
+        if (t.isEmpty()) return true;
+        if (DOC_TYPE_FRAGMENT_TITLES.contains(t)) return true;
+        if (t.length() <= 1) return true;
+        if (t.matches("[0-9０-９.,，、:：\\-－/／]+")) return true;
+        return t.matches("^[0-9０-９]{4}[年./／\\-][0-9０-９]{1,2}[月./／\\-][0-9０-９]{1,2}日?$");
+    }
+
+    /** 页级文种按编目规范名归一（与件名规范化同一张表）；未命中时只做尾部清洗。 */
+    static String canonicalDocType(String docType) {
+        if (docType == null) return "";
+        String t = TitleSplitter.cleanTitle(docType.trim());
+        String mapped = COURT_TITLE_CANON.get(t);
+        return mapped != null ? mapped : t;
+    }
+
+    /**
+     * 件题名规范化（只改四级题名，不动件边界与纸面题名），用于 grounding 降级分件后的落表。
+     *
+     * <p>2026-11-28 口径：题名列只放纸面标题，别名归一结果写入 {@code level4Title}
+     * （客户词表 {@code level4_title}），供「四级题名」列消费；{@code title} 保持纸面。</p>
      *
      * @param trialLevel 卷级审级（一审判 / 二审…），决定非税收入缴款书的条项名
      */
@@ -3221,9 +3299,8 @@ public class BatchExtractionManager {
             String mapped = NON_TAX_RECEIPT.equals(title)
                     ? (second ? "上诉案件受理费缴费凭证" : "一审案件受理费缴费凭证")
                     : COURT_TITLE_CANON.get(title);
-            if (mapped != null && !mapped.equals(title)) {
-                piece.title = mapped;
-            }
+            // 纸面题名原样保留；映射结果只写四级题名，未命中时四级题名回退纸面名。
+            piece.level4Title = (mapped != null && !mapped.equals(title)) ? mapped : title;
         }
     }
 
@@ -3322,8 +3399,9 @@ public class BatchExtractionManager {
             int i = p.startPage - 1;
             if (i >= 0 && i < docTypeByPage.size()) {
                 String docType = docTypeByPage.get(i);
-                if (!docType.isEmpty()) {
-                    p.title = docType;
+                if (!docType.isEmpty() && isFragmentTitle(p.title)) {
+                    // 只在件名是残片时补全，且补的是规范名而不是文种原文
+                    p.title = canonicalDocType(docType);
                 }
             }
         }
@@ -3366,6 +3444,9 @@ public class BatchExtractionManager {
             mapped.startPage = startIdx + 1;
             mapped.endPage = endIdx + 1;
             mapped.title = p.title;
+            // 四级题名（客户词表 level4_title 映射后的成品名）必须随件一起搬运：
+            // 结果表「四级题名」列取自该字段，漏拷会让整列回退成题名（0394 实测）。
+            mapped.level4Title = p.level4Title;
             mapped.level3Title = p.level3Title;
             mapped.level3Source = p.level3Source;
             mapped.startPageNo = pageNoAt(unit, startIdx);
@@ -3448,6 +3529,25 @@ public class BatchExtractionManager {
         for (String title : pieceTitles) {
             if (title == null || title.contains("原审")) continue;
             if (title.contains("二审")) return "二审";
+        }
+        return null;
+    }
+
+    /**
+     * 一审法院制作的立案程序文书题名。二审卷同样会附一审判决书等前审材料，但不会有
+     * 「受理案件通知书」「应诉通知书」「举证通知书」这类一审立案三件套——它们是一审
+     * 立案时由一审法院制作并送达当事人的。故缺二审程序证据时据此判定本案为一审。
+     *
+     * @return "一审" 存在一审立案文书；null 无该证据
+     */
+    static String firstInstanceTrialLevel(List<String> pieceTitles) {
+        if (pieceTitles == null) return null;
+        for (String title : pieceTitles) {
+            if (title == null || title.contains("原审") || title.contains("一审")) continue;
+            if (title.contains("受理案件通知书") || title.contains("应诉通知书")
+                    || title.contains("举证通知书")) {
+                return "一审";
+            }
         }
         return null;
     }
@@ -4024,6 +4124,9 @@ public class BatchExtractionManager {
             // 整卷尚未结案（随案/在办卷），页级误抽的「判决」「调解」等按无依据处理
             if (!summary.hasClosingDocument()) {
                 summary.volumeElements.remove("jiean_fangshi");
+            } else {
+                // 卷面没有结案方式栏目时，按卷内结案文书的文种补齐（只填空值）
+                summary.inferClosingMethod();
             }
             Row row = new Row(columnModel.getMaxCellIndex() + 1);
             put(columnModel, row, "案卷号", summary.caseNo);

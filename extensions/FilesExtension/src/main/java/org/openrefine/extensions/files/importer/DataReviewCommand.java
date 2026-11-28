@@ -240,6 +240,11 @@ public class DataReviewCommand extends Command {
             // 逐项参数（选项集口径，可选）：{规则key: {参数: 值}}，缺省时全部走默认值
             Map<String, Map<String, Object>> ruleParams =
                     parseRuleParams(request.getParameter("ruleParams"));
+            if (ruleParams.isEmpty()) {
+                // 项目页「立即校审」只回传 rules（逐项参数挂在规则上）：从规则数组补齐，
+                // 保证保存过的参数在重跑时生效，而不是静默回落默认值。
+                ruleParams = paramsOfRules(rules);
+            }
             if (catalogOnly) {
                 if (catalogNode == null) {
                     respondError(response, "纯数据校审需要同时提供 catalog");
@@ -301,7 +306,7 @@ public class DataReviewCommand extends Command {
                 if (!ruleParams.isEmpty()) {
                     record.put("ruleParams", ruleParams);
                 }
-                putTemplateComplete(record, templateNode);
+                putTemplateSnapshot(record, templateNode);
                 record.put("resultVersion", version);
                 record.put("hasResult", true);
                 record.put("issueCount", errorCount + warningCount);
@@ -379,7 +384,7 @@ public class DataReviewCommand extends Command {
             if (!ruleParams.isEmpty()) {
                 record.put("ruleParams", ruleParams);
             }
-            putTemplateComplete(record, templateNode);
+            putTemplateSnapshot(record, templateNode);
             // 件级链路把件清单摘要一并登记：参数页（view=review-params）据此只读展示
             // 「本件有哪些件、每件要求什么」，不必重跑校审；旧链路不写，记录保持原样。
             if (pieces != null) {
@@ -483,6 +488,23 @@ public class DataReviewCommand extends Command {
             }
         } catch (Exception e) {
             logger.warn("ruleParams 不是合法 JSON，按默认参数处理: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 规则数组里的逐项参数（{@code [{key,params}]}）→ {@code {key:params}}。
+     * 与 {@code ruleParams} 表单字段同构，用于项目页重跑时从已保存规则还原参数。
+     */
+    private static Map<String, Map<String, Object>> paramsOfRules(List<ReviewRule> rules) {
+        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+        if (rules == null) {
+            return out;
+        }
+        for (ReviewRule rule : rules) {
+            if (rule.params != null && !rule.params.isEmpty()) {
+                out.put(rule.key, new LinkedHashMap<>(rule.params));
+            }
         }
         return out;
     }
@@ -1400,13 +1422,15 @@ public class DataReviewCommand extends Command {
     }
 
     /**
-     * 模板完备性段随任务落盘：项目页「校审参数 → 完备性」按它渲染件类型清单，
-     * 与引擎判定读的是同一份快照（不另维护 OR 侧口径）。无模板时不写，记录保持原样。
+     * 模板快照随任务落盘：项目页按 {@code complete} 渲染件类型清单、按 {@code options}
+     * 渲染「全部检查项 + 逐项勾选 + 逐项参数」，与引擎判定读的是同一份快照（不另维护 OR 侧口径）。
+     * 无模板时不写，记录保持原样。
      */
-    private static void putTemplateComplete(Map<String, Object> record, JsonNode templateNode) {
-        if (templateNode == null) {
+    private static void putTemplateSnapshot(Map<String, Object> record, JsonNode templateNode) {
+        if (templateNode == null || !templateNode.isObject()) {
             return;
         }
+        record.put("template", mapper.convertValue(templateNode, Map.class));
         JsonNode complete = templateNode.get("complete");
         record.put("templateComplete", mapper.convertValue(
                 complete == null || !complete.isObject() ? templateNode : complete, Map.class));
@@ -1893,7 +1917,8 @@ public class DataReviewCommand extends Command {
             return;
         }
         for (ReviewRule rule : rules) {
-            if (!isReviewRuleKey(rule.key)) {
+            // 选项集口径：数据类规则（缺件/缺页/空件/件序/卷内目录/文书要素）也可在项目页勾选保存
+            if (!isReviewRuleKey(rule.key) && !isCatalogRuleKey(rule.key)) {
                 respondError(response, "暂不支持的校审规则: " + rule.name);
                 return;
             }

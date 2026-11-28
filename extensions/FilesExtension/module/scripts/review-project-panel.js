@@ -226,7 +226,16 @@ var ReviewProjectPanel = (function() {
 
   function render(task) {
     currentTask = task;
-    state = ReviewConfigPanelUI.createState(parseSavedRules(task));
+    // 平台下发的选项集（完整检查项 + 逐项参数）：有则按「勾选 + 调参」渲染，
+    // 无（旧任务）则回退本地规则表。
+    var platformOptions = (task.template && task.template.options
+      && task.template.options.length) ? task.template.options : null;
+    state = ReviewConfigPanelUI.createState(parseSavedRules(task), platformOptions, task.template);
+    state.templateMeta = task.template ? {
+      name: task.template.name || '',
+      version: task.template.version || task.templateVersion || '',
+      source: task.template.source || ''
+    } : null;
     // 模板标识随任务落盘（平台下发 templateId）：项目页把模板栏还原成选中状态，
     // 各页签参数按模板回显，不再显示「按模板默认」。
     if (task.templateId) {
@@ -315,6 +324,10 @@ var ReviewProjectPanel = (function() {
       elmts.hint.text('校审任务进行中，暂时不能修改参数；请等待完成或停止后再保存。');
     } else if (!task.rootPath) {
       elmts.hint.text('该项目尚未建立校审任务，请先在校审控制台创建校审项目。');
+    } else if (!(state && state.options && state.options.length)) {
+      // 旧任务：平台下发选项集之前创建，任务记录里没有模板快照，只能显示本地规则表
+      elmts.hint.text('本项目任务未携带平台选项集（创建于平台下发选项集之前）：'
+          + '当前显示本地规则表；从平台重新发起一次校审后，本页即按平台的「选项集」渲染。');
     } else if (state && state.checked['piece_combo'] && task.mode !== 'review-piece') {
       elmts.hint.text('已选「内容组合类」：当前任务是文件级校审（无件清单，pieceMode=false），'
           + '该项不会产生件级结果；请由平台按抽取项目号启动校审。');

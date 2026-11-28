@@ -66,7 +66,7 @@ var ReviewConfigPanelUI = (function() {
     { title: '刑事证据', kind: '提供人签名 + 单位印章（AND）', coverage: '末页', roles: '2', enabled: false }
   ];
 
-  var COVERAGE_OPTIONS = ['逐页', '末页', '结尾', '首尾页', '全卷 · 末页', '件内一处'];
+  var COVERAGE_OPTIONS = ['逐页', '末页', '结尾', '首末页', '全卷 · 末页', '件内一处'];
 
   /** 件序基线下拉（与平台模板 payload.order.baseline 对齐） */
   var ORDER_BASELINES = [
@@ -86,18 +86,20 @@ var ReviewConfigPanelUI = (function() {
       missingAction: DEFAULT_PARAMS.missingAction };
   }
 
-  /** 签章页参数 + 每行覆盖粒度（rows 以 SEAL_REQUIREMENTS 下标为键） */
+  /** 签章页参数 + 每行覆盖粒度/勾选状态（rows / checked 以要求行下标为键） */
   function defaultSeal(tpl, saved) {
     var p = (tpl && tpl.params) || {};
     var seal = {
-      sealConfidence: p.sealConfidence != null ? p.sealConfidence : 0.78,
-      signConfidence: p.signConfidence != null ? p.signConfidence : 0.72,
+      sealConfidence: p.sealConfidence != null ? p.sealConfidence : 0.75,
+      signConfidence: p.signConfidence != null ? p.signConfidence : 0.70,
       allowSignatureAsSeal: true,
       rows: {},
+      checked: {},
       custom: []
     };
     SEAL_REQUIREMENTS.forEach(function(row, i) {
       seal.rows[i] = row.coverage;
+      seal.checked[i] = row.enabled;
     });
     return mergeSeal(seal, saved);
   }
@@ -115,6 +117,11 @@ var ReviewConfigPanelUI = (function() {
         if (typeof saved.rows[i] === 'string' && saved.rows[i]) {
           base.rows[i] = saved.rows[i];
         }
+      });
+    }
+    if (saved.checked) {
+      Object.keys(saved.checked).forEach(function(k) {
+        base.checked[k] = !!saved.checked[k];
       });
     }
     if (saved.custom && saved.custom.length) {
@@ -184,27 +191,35 @@ var ReviewConfigPanelUI = (function() {
 
   /**
    * 新建表单状态。
-   * @param {Array} selectedRules 已保存的规则清单（[{key}]）；为空时按「所有已启用规则默认勾选」处理
+   * @param {Array} selectedRules 已保存的规则清单（[{key,params}]）；为空时按平台选项集默认值处理
+   * @param {Array} platformOptions 平台下发的选项集（[{key,name,section,enabled,params,paramDefs,open}]）；
+   *        有该项时按「全部检查项 + 逐项勾选 + 逐项参数」渲染，无则回退本地规则表
+   * @param {Object} platformTemplate 平台随任务下发的模板快照（含 seal 段）；
+   *        签章页的签章要求行与置信度以它为准，缺失时回退本地设计稿默认值
    */
-  function createState(selectedRules) {
+  function createState(selectedRules, platformOptions, platformTemplate) {
     var cats = categories();
     var state = { activeKey: cats.length ? cats[0].key : '', checked: {}, templateId: '',
       catalog: [], catalogMeta: null, comboFilter: null, templateComplete: null,
-      params: null, seal: null, order: null, paramsSaved: false };
+      params: null, seal: null, order: null, paramsSaved: false,
+      options: null, optionParams: {}, templateSeal: null,
+      template: platformTemplate || null, rowChecks: {}, sectionParams: {} };
     var saved = null;
     if (selectedRules && selectedRules.length > 0) {
       saved = {};
       for (var i = 0; i < selectedRules.length; i++) {
         var key = selectedRules[i] && selectedRules[i].key;
         if (key) {
-          saved[key] = true;
+          saved[key] = selectedRules[i];
         }
-        // 页签级参数随规则落盘（挂在首条规则的 options 上）：重开页面时回填
+        // 页签级参数、行级勾选随规则落盘（挂在首条规则的 options 上）：重开页面时回填
         var options = selectedRules[i] && selectedRules[i].options;
         if (!state.params && options) {
           state.params = mergeParams(defaultParams(), options.complete);
           state.seal = defaultSeal(null, options.seal);
           state.order = defaultOrder(null, options.order);
+          state.rowChecks = options.rowChecks || {};
+          state.sectionParams = options.sections || {};
           state.paramsSaved = true;
         }
       }
@@ -218,6 +233,35 @@ var ReviewConfigPanelUI = (function() {
     if (!state.order) {
       state.order = defaultOrder(null, null);
     }
+    // 签章页以平台模板 seal 段为准（签章要求行、置信度、覆盖粒度）；
+    // 用户保存过的值优先，未被保存过时按平台值回填。
+    if (platformTemplate && platformTemplate.seal) {
+      state.templateSeal = platformTemplate.seal;
+      if (!state.paramsSaved) {
+        state.seal = mergeSeal(state.seal, {
+          sealConfidence: platformTemplate.seal.sealConfidence,
+          signConfidence: platformTemplate.seal.signConfidence,
+          allowSignatureAsSeal: platformTemplate.seal.allowSignatureOrPrint
+        });
+        state.seal.rows = {};
+        state.seal.checked = {};
+      }
+    }
+    // 选项集模式：开关与逐项参数都来自平台下发的快照，已保存值优先
+    if (platformOptions && platformOptions.length) {
+      state.options = platformOptions;
+      platformOptions.forEach(function(opt) {
+        var key = opt && opt.key;
+        if (!key) {
+          return;
+        }
+        var savedRule = saved ? saved[key] : null;
+        state.checked[key] = saved ? !!savedRule : !!opt.enabled;
+        state.optionParams[key] = mergeOptionParams(optionDefaults(opt),
+            savedRule && savedRule.params);
+      });
+      return state;
+    }
     cats.forEach(function(cat) {
       cat.rules.forEach(function(rule) {
         if (!rule.enabled) {
@@ -230,6 +274,99 @@ var ReviewConfigPanelUI = (function() {
       });
     });
     return state;
+  }
+
+  /* ---------------- 平台选项集（选项集模式） ---------------- */
+
+  /** 选项集参数默认值：取参数定义的 default */
+  function optionDefaults(opt) {
+    var out = {};
+    (opt.paramDefs || []).forEach(function(def) {
+      if (def && def.key) {
+        out[def.key] = def['default'];
+      }
+    });
+    return out;
+  }
+
+  /** 已保存参数覆盖默认值（只认参数定义里声明过的键） */
+  function mergeOptionParams(base, saved) {
+    if (!saved) {
+      return base;
+    }
+    if (Array.isArray(saved)) {
+      return base;
+    }
+    Object.keys(saved).forEach(function(k) {
+      base[k] = saved[k];
+    });
+    return base;
+  }
+
+  /** 平台页签 key ↔ OR 本地页签 key（documentElement/pieceCombo 为平台驼峰写法） */
+  function normSection(section) {
+    if (section === 'documentElement') {
+      return 'document_element';
+    }
+    if (section === 'pieceCombo') {
+      return 'piece_combo';
+    }
+    return section || '';
+  }
+
+  /**
+   * 选项所属页签：优先用平台下发的 section；缺失时按本地规则表反查，仍找不到归入完备性。
+   */
+  function optionSection(opt) {
+    var section = normSection(opt.section);
+    if (section) {
+      return section;
+    }
+    var cats = categories();
+    for (var i = 0; i < cats.length; i++) {
+      for (var j = 0; j < cats[i].rules.length; j++) {
+        if (cats[i].rules[j].key === opt.key) {
+          return cats[i].key;
+        }
+      }
+    }
+    return cats.length ? cats[0].key : 'complete';
+  }
+
+  function optionsInTab(state, tabKey) {
+    var out = [];
+    (state.options || []).forEach(function(opt) {
+      if (opt && opt.key && optionSection(opt) === tabKey) {
+        out.push(opt);
+      }
+    });
+    return out;
+  }
+
+  /** 选项所属页签的展示名（规则清单里的 category 字段，保持与平台页签一致） */
+  function categoryNameOf(opt) {
+    var key = optionSection(opt);
+    var cats = categories();
+    for (var i = 0; i < cats.length; i++) {
+      if (cats[i].key === key) {
+        return cats[i].name;
+      }
+    }
+    return '';
+  }
+
+  /** 选项当前参数值（去掉空值；全部为空时返回 null，不落盘空参数） */
+  function paramValuesOf(state, key) {
+    var values = state.optionParams[key] || {};
+    var out = null;
+    Object.keys(values).forEach(function(k) {
+      var v = values[k];
+      if (v !== undefined && v !== null && v !== '') {
+        out = out || {};
+        out[k] = v;
+      }
+    });
+    return out;
   }
 
   /** 套用规则模板：按模板列出的规则回填（只影响已开放能力，未开放项保持置灰）。 */
@@ -266,6 +403,11 @@ var ReviewConfigPanelUI = (function() {
     state.order = defaultOrder(tpl, null);
   }
 
+  /** 是否平台选项集模式（有下发的 options 即按「全部检查项 + 逐项参数」渲染） */
+  function optionMode(state) {
+    return !!(state && state.options && state.options.length);
+  }
+
   /**
    * 渲染业务页签与当前页签的规则清单；切页签会原地重绘两侧容器。
    * @param {jQuery} $tabs 页签容器
@@ -290,7 +432,9 @@ var ReviewConfigPanelUI = (function() {
 
     $tabs.empty();
     cats.forEach(function(cat) {
-      var enabled = cat.rules.some(function(rule) { return rule.enabled; });
+      var enabled = optionMode(state)
+          ? optionsInTab(state, cat.key).length > 0
+          : cat.rules.some(function(rule) { return rule.enabled; });
       $('<a href="javascript:void(0)" class="review-category-tab"></a>')
           .text(cat.name)
           .attr('title', cat.desc || '')
@@ -323,11 +467,47 @@ var ReviewConfigPanelUI = (function() {
       $('<div class="review-rule-category-desc"></div>').text(descText).appendTo($list);
     }
 
+    // 选项集模式：每个页签都按设计稿渲染「参数 + 清单表格（行级勾选）」；
+    // 行勾选默认值由平台模板下发，用户改动随任务规则落盘（options.rowChecks）。
+    if (optionMode(state)) {
+      if (active.key === 'complete') {
+        renderCompleteParams($list, state);
+        renderCompleteTable($list, state);
+      } else if (active.key === 'seal') {
+        renderSealParams($list, state);
+        renderSealTable($list, state, rerender);
+      } else if (active.key === 'order') {
+        renderOrderParams($list, state);
+        renderOrderTable($list, state, rerender);
+      } else if (active.key === 'reconcile') {
+        renderReconcileParams($list, state);
+        renderReconcileTable($list, state);
+      } else if (active.key === 'volume') {
+        renderVolumeParams($list, state);
+        renderVolumeTable($list, state);
+      } else if (active.key === 'document_element') {
+        renderDocumentParams($list, state);
+        renderDocumentTable($list, state);
+      } else if (active.key === 'piece_combo') {
+        renderComboParams($list, state);
+        renderComboTable($list, state);
+      } else {
+        renderOptionTable($list, active, state, $note, onChange);
+      }
+      updateNote($note, state);
+      return;
+    }
+
     renderParamLine($list, active.key, currentTemplate(state), state.templateComplete, state, rerender);
 
     if (active.key === 'piece_combo') {
-      // 内容组合类的表格即「二级目录组合表」，不再重复一行规则表
-      renderCatalog($list, state, rerender);
+      // 内容组合类主表：优先用平台下发的组合清单（与选项集模式同一张表）；
+      // 旧任务没有该段时回退「本次提交目录」摘要
+      if (templateSection(state, 'pieceCombo')) {
+        renderComboTable($list, state);
+      } else {
+        renderCatalog($list, state, rerender);
+      }
     } else if (active.key === 'complete' && hasCompleteTemplate(state)) {
       // 完备性主表：渲染平台下发的模板件类型清单（与引擎判定同一份快照）
       renderCompleteTable($list, state);
@@ -337,6 +517,12 @@ var ReviewConfigPanelUI = (function() {
     } else if (active.key === 'order') {
       // 顺序与时限主表：件序基线来自模板快照，件清单不全时只展示已有条目、不判缺件
       renderOrderTable($list, state, rerender);
+    } else if (active.key === 'reconcile' && templateSection(state, 'reconcile')) {
+      renderReconcileTable($list, state);
+    } else if (active.key === 'volume' && templateSection(state, 'volume')) {
+      renderVolumeTable($list, state);
+    } else if (active.key === 'document_element' && templateSection(state, 'documentElement')) {
+      renderDocumentTable($list, state);
     } else {
       renderRuleTable($list, active, state, $note, onChange);
     }
@@ -356,6 +542,22 @@ var ReviewConfigPanelUI = (function() {
     }
     if (key === 'order') {
       renderOrderParams($list, state);
+      return;
+    }
+    if (key === 'reconcile') {
+      renderReconcileParams($list, state);
+      return;
+    }
+    if (key === 'volume') {
+      renderVolumeParams($list, state);
+      return;
+    }
+    if (key === 'document_element') {
+      renderDocumentParams($list, state);
+      return;
+    }
+    if (key === 'piece_combo') {
+      renderComboParams($list, state);
       return;
     }
     var rows = paramRows(key, tpl);
@@ -506,6 +708,61 @@ var ReviewConfigPanelUI = (function() {
     return [];
   }
 
+  /**
+   * 平台模板的各页签段（complete / seal / order / reconcile / volume / documentElement / pieceCombo）。
+   * 设计稿表格的数据都从这里取，缺失时回退本地设计稿默认值。
+   */
+  function templateSection(state, key) {
+    var t = state.template;
+    return t && t[key] ? t[key] : null;
+  }
+
+  /** 行级勾选默认值：用户保存值优先，其次平台下发的行 enabled / status */
+  function rowChecked(state, tab, rowKey, defaultOn) {
+    var id = tab + ':' + rowKey;
+    if (state.rowChecks && state.rowChecks[id] != null) {
+      return !!state.rowChecks[id];
+    }
+    return defaultOn !== false;
+  }
+
+  /** 行首复选框（设计稿表格统一第一列），改动写回 state.rowChecks 随规则落盘 */
+  function rowCheckCell($tr, state, tab, rowKey, defaultOn, locked) {
+    var $td = $('<td class="review-seal-check"></td>').appendTo($tr);
+    var $cb = $('<input type="checkbox" class="review-rule-checkbox"/>')
+        .prop('checked', rowChecked(state, tab, rowKey, defaultOn))
+        .appendTo($td);
+    if (locked) {
+      $cb.prop('disabled', true);
+    }
+    $cb.on('change', function() {
+      state.rowChecks[tab + ':' + rowKey] = !!this.checked;
+    });
+    return $cb;
+  }
+
+  /** 行主键：优先平台下发的稳定 id，缺失时退回序号 */
+  function rowIdOf(row, index) {
+    return String(row.id || row.key || row.typeCode || row.docType
+        || (row.order != null ? row.order : index));
+  }
+
+  /** 页签级参数读写（随任务规则落盘到 options.sections） */
+  function sectionParam(state, section, key, def) {
+    var s = (state.sectionParams || {})[section] || {};
+    return s[key] != null ? s[key] : def;
+  }
+
+  function setSectionParam(state, section, key, value) {
+    if (!state.sectionParams) {
+      state.sectionParams = {};
+    }
+    if (!state.sectionParams[section]) {
+      state.sectionParams[section] = {};
+    }
+    state.sectionParams[section][key] = value;
+  }
+
   /** 规则表：检查项（可勾选）/ 覆盖粒度 / 判定状态 / 说明；未开放项整行置灰。 */
   function renderRuleTable($list, active, state, $note, onChange) {
     var $table = $('<table class="review-rule-table"></table>').appendTo($list);
@@ -545,6 +802,117 @@ var ReviewConfigPanelUI = (function() {
     });
   }
 
+  /**
+   * 选项集主表：平台下发的全部检查项，逐项「启用勾选 + 参数控件」。
+   * 未开放项（open=false）置灰，并显示平台给出的待开放原因。
+   */
+  function renderOptionTable($list, active, state, $note, onChange) {
+    var opts = optionsInTab(state, active.key);
+    var $table = $('<table class="review-rule-table review-option-table"></table>').appendTo($list);
+    var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
+    ['检查项', '参数', '判定状态'].forEach(function(h) {
+      $('<th></th>').text(h).appendTo($hr);
+    });
+    var $tbody = $('<tbody></tbody>').appendTo($table);
+    if (!opts.length) {
+      $('<tr></tr>').append($('<td colspan="3" class="review-combo-empty-cell"></td>')
+          .text('平台未下发本页签的检查项。')).appendTo($tbody);
+      return;
+    }
+    opts.forEach(function(opt) {
+      var open = opt.open !== false;
+      var $tr = $('<tr></tr>').appendTo($tbody);
+      if (!open) {
+        $tr.addClass('review-rule-row-disabled');
+      }
+      var $nameCell = $('<td class="review-rule-name-cell"></td>').appendTo($tr);
+      var $item = $('<label class="review-rule-item"></label>').appendTo($nameCell);
+      var $cb = $('<input type="checkbox" class="review-rule-checkbox"/>').val(opt.key);
+      if (!open) {
+        $cb.prop('disabled', true);
+      } else {
+        $cb.prop('checked', !!state.checked[opt.key]);
+      }
+      $cb.on('change', function() {
+        state.checked[opt.key] = $(this).is(':checked');
+        updateNote($note, state);
+        if (onChange) {
+          onChange();
+        }
+      });
+      $item.append($cb).append($('<span class="review-rule-name"></span>').text(opt.name || opt.key));
+
+      renderOptionParams($('<td class="review-option-params"></td>').appendTo($tr), opt, state);
+
+      var $status = $('<td></td>').appendTo($tr);
+      $('<span class="review-rule-status"></span>')
+          .addClass(open ? 'ok' : 'locked')
+          .text(open ? '已开放' : '待开放')
+          .attr('title', open ? '' : (opt.blockedBy || '平台尚未开放'))
+          .appendTo($status);
+    });
+  }
+
+  /** 单个检查项的参数控件：按平台参数定义渲染 number / boolean / select / text */
+  function renderOptionParams($cell, opt, state) {
+    var defs = opt.paramDefs || [];
+    if (!defs.length) {
+      return;
+    }
+    var values = state.optionParams[opt.key]
+        || (state.optionParams[opt.key] = optionDefaults(opt));
+    defs.forEach(function(def) {
+      if (!def || !def.key) {
+        return;
+      }
+      var value = values[def.key] != null ? values[def.key] : def['default'];
+      var setValue = function(v) {
+        values[def.key] = v;
+      };
+      if (def.type === 'boolean') {
+        paramCheckbox($cell, def.label || def.key, value !== false, setValue);
+        return;
+      }
+      var $f = paramField($cell, def.label || def.key);
+      if (def.type === 'select') {
+        var $sel = $('<select class="review-param-select"></select>').appendTo($f);
+        (def.options || []).forEach(function(o) {
+          $('<option></option>').val(o.value).text(o.label || o.value).appendTo($sel);
+        });
+        $sel.val(value);
+        $sel.on('change', function() {
+          setValue(String($(this).val()));
+        });
+        return;
+      }
+      if (def.type === 'number') {
+        var $inp = $('<input type="number" step="0.01" class="review-param-input"/>')
+            .val(value == null ? '' : value).appendTo($f);
+        if (def.min != null) { $inp.attr('min', def.min); }
+        if (def.max != null) { $inp.attr('max', def.max); }
+        $inp.on('change', function() {
+          var v = parseFloat($(this).val());
+          if (isNaN(v)) { v = def['default']; }
+          if (def.min != null) { v = Math.max(Number(def.min), v); }
+          if (def.max != null) { v = Math.min(Number(def.max), v); }
+          $(this).val(v);
+          setValue(v);
+        });
+        return;
+      }
+      var $txt = $('<input type="text" class="review-param-input"/>')
+          .val(value == null ? '' : value).appendTo($f);
+      $txt.on('change', function() {
+        setValue(String($(this).val()));
+      });
+    });
+    var hints = defs.filter(function(def) { return def && def.hint; })
+        .map(function(def) { return def.hint; });
+    if (hints.length) {
+      $cell.attr('title', hints.join('；'));
+    }
+  }
+
   /** 是否有平台下发的完备性模板快照（有则主表按模板清单渲染）。 */
   function hasCompleteTemplate(state) {
     return !!(state.templateComplete && state.templateComplete.items
@@ -552,7 +920,7 @@ var ReviewConfigPanelUI = (function() {
   }
 
   /**
-   * 完备性主表：件类型 / 别名集 / 必需可选 / 条件 / 判定状态。
+   * 完备性主表：复选框 / 件类型 / 别名集 / 必需可选 / 条件 / 判定状态。
    * 数据只来自平台随校审下发的模板快照（与本页参数行、引擎判定同源），OR 侧不另存一份口径。
    */
   function renderCompleteTable($list, state) {
@@ -560,16 +928,18 @@ var ReviewConfigPanelUI = (function() {
     var items = complete.items || [];
     var $table = $('<table class="review-rule-table review-complete-table"></table>').appendTo($list);
     var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
-    ['件类型', '别名集', '必需/可选', '条件', '判定状态'].forEach(function(h) {
+    ['', '件类型', '别名集', '必需/可选', '条件', '判定状态'].forEach(function(h) {
       $('<th></th>').text(h).appendTo($hr);
     });
     var $tbody = $('<tbody></tbody>').appendTo($table);
-    items.forEach(function(item) {
+    items.forEach(function(item, index) {
       var pending = item.status === 'pending';
       var $tr = $('<tr></tr>').appendTo($tbody);
       if (pending) {
         $tr.addClass('review-rule-row-disabled');
       }
+      rowCheckCell($tr, state, 'complete', rowIdOf(item, index),
+          pending ? false : item.enabled !== false, pending);
       $('<td></td>').text(item.title || item.level2 || '').appendTo($tr);
       var aliases = item.aliases || [];
       $('<td class="review-rule-desc"></td>')
@@ -595,6 +965,47 @@ var ReviewConfigPanelUI = (function() {
   }
 
   /**
+   * 签章要求行：优先用平台随任务下发的模板 seal.rules（与引擎判定同源），
+   * 旧任务/新建页无平台快照时回退设计稿本地默认值。
+   */
+  function sealRows(state) {
+    var seal = state.templateSeal;
+    if (seal && seal.rules && seal.rules.length) {
+      // 旧模板快照的行是英文枚举（lastPage / everyPage / court_seal…），展示不出设计稿文案，
+      // 这类任务回退本地设计稿默认值；新模板以中文字面值 + sealTypeCode 下发。
+      var legacy = seal.rules.some(function(r) {
+        var cov = String(r.coverage || '');
+        var kind = String(r.sealType || '');
+        return ['lastPage', 'everyPage', 'piece'].indexOf(cov) >= 0
+            || ['court_seal', 'signature', 'fingerprint', 'seal_cross'].indexOf(kind) >= 0;
+      });
+      if (!legacy) {
+        return seal.rules.map(function(r) {
+          var roles = r.rolesText;
+          if (roles == null || roles === '') {
+            roles = (r.roleCount != null && Number(r.roleCount) > 0) ? String(r.roleCount) : '—';
+          }
+          return {
+            title: r.pieceType || r.title || '',
+            kind: r.sealType || r.kind || '',
+            coverage: r.coverage || '末页',
+            roles: roles,
+            // 新模板给 status（enabled/pending），旧快照只有布尔 open
+            enabled: r.status ? r.status === 'enabled' : r.open !== false
+          };
+        });
+      }
+    }
+    return SEAL_REQUIREMENTS;
+  }
+
+  /** 覆盖粒度下拉选项：优先平台下发，缺失时用设计稿本地值 */
+  function sealCoverageOptions(state) {
+    var opts = state.templateSeal && state.templateSeal.coverageOptions;
+    return (opts && opts.length) ? opts : COVERAGE_OPTIONS;
+  }
+
+  /**
    * 签章与签署主表：件类型 / 签章类型 / 覆盖粒度（下拉）/ 角色位 / 判定状态。
    * 覆盖粒度默认选设计稿字面值，可在行内下拉调整；底部「+ 添加签章要求」可追加人工补充项。
    */
@@ -604,15 +1015,25 @@ var ReviewConfigPanelUI = (function() {
     }
     var $table = $('<table class="review-rule-table review-seal-table"></table>').appendTo($list);
     var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
-    ['件类型', '签章类型', '覆盖粒度', '角色位', '判定状态'].forEach(function(h) {
+    ['', '件类型', '签章类型', '覆盖粒度', '角色位', '判定状态'].forEach(function(h) {
       $('<th></th>').text(h).appendTo($hr);
     });
     var $tbody = $('<tbody></tbody>').appendTo($table);
 
+    /** 行首勾选：默认值由平台模板下发（enabled），用户改动写回 state 随规则落盘 */
+    function checkCell($tr, checked, onPick) {
+      var $cb = $('<input type="checkbox" class="review-rule-checkbox"/>')
+          .prop('checked', !!checked)
+          .appendTo($('<td class="review-seal-check"></td>').appendTo($tr));
+      $cb.on('change', function() {
+        onPick(!!this.checked);
+      });
+    }
+
     /** 覆盖粒度下拉：默认取传入值（新增行默认「末页」），改动写回调用方 */
     function coverageSelect($cell, value, onPick) {
       var $sel = $('<select class="review-param-select review-seal-coverage"></select>').appendTo($cell);
-      COVERAGE_OPTIONS.forEach(function(opt) {
+      sealCoverageOptions(state).forEach(function(opt) {
         $('<option></option>').val(opt).text(opt).appendTo($sel);
       });
       $sel.val(value);
@@ -621,11 +1042,18 @@ var ReviewConfigPanelUI = (function() {
       });
     }
 
-    SEAL_REQUIREMENTS.forEach(function(row, i) {
+    sealRows(state).forEach(function(row, i) {
       var $tr = $('<tr></tr>').appendTo($tbody);
       if (!row.enabled) {
         $tr.addClass('review-rule-row-disabled');
       }
+      var checked = state.seal.checked[i];
+      if (checked == null) {
+        checked = row.enabled;
+      }
+      checkCell($tr, checked, function(v) {
+        state.seal.checked[i] = v;
+      });
       $('<td></td>').text(row.title).appendTo($tr);
       $('<td></td>').text(row.kind).appendTo($tr);
       coverageSelect($('<td></td>').appendTo($tr), state.seal.rows[i] || row.coverage, function(v) {
@@ -641,6 +1069,12 @@ var ReviewConfigPanelUI = (function() {
     // 人工追加的签章要求：文本字段直接在行内编辑
     state.seal.custom.forEach(function(row) {
       var $tr = $('<tr></tr>').appendTo($tbody);
+      if (row.enabled == null) {
+        row.enabled = true;
+      }
+      checkCell($tr, row.enabled, function(v) {
+        row.enabled = v;
+      });
       function textCell(placeholder, key) {
         var $inp = $('<input type="text" class="review-seal-input"/>')
             .attr('placeholder', placeholder).val(row[key] || '')
@@ -671,6 +1105,15 @@ var ReviewConfigPanelUI = (function() {
         .text('恢复模板默认')
         .on('click', function() {
           state.seal = defaultSeal(currentTemplate(state), null);
+          if (state.templateSeal) {
+            state.seal = mergeSeal(state.seal, {
+              sealConfidence: state.templateSeal.sealConfidence,
+              signConfidence: state.templateSeal.signConfidence,
+              allowSignatureAsSeal: state.templateSeal.allowSignatureOrPrint
+            });
+            state.seal.rows = {};
+            state.seal.checked = {};
+          }
           rerender();
         })
         .appendTo($foot);
@@ -709,18 +1152,20 @@ var ReviewConfigPanelUI = (function() {
 
     var $table = $('<table class="review-rule-table review-order-table"></table>').appendTo($list);
     var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
-    ['序号', '件题名', '必需', '允许缺省', '判定状态'].forEach(function(h) {
+    ['', '序号', '件题名', '必需', '允许缺省', '判定状态'].forEach(function(h) {
       $('<th></th>').text(h).appendTo($hr);
     });
     var $tbody = $('<tbody></tbody>').appendTo($table);
 
-    items.forEach(function(item) {
+    items.forEach(function(item, index) {
       var pending = item.status === 'pending';
       var optional = item.required === false;
       var $tr = $('<tr></tr>').appendTo($tbody);
       if (pending) {
         $tr.addClass('review-rule-row-disabled');
       }
+      rowCheckCell($tr, state, 'order', rowIdOf(item, index),
+          pending ? false : item.enabled !== false, pending);
       $('<td class="review-order-no"></td>').text(item.order != null ? item.order : '').appendTo($tr);
       $('<td></td>').text(item.title).appendTo($tr);
       $('<td></td>').text(optional ? '否' : '是').appendTo($tr);
@@ -734,6 +1179,7 @@ var ReviewConfigPanelUI = (function() {
     // 人工插入的件序：只登记基线声明，文本行内编辑
     state.order.custom.forEach(function(row) {
       var $tr = $('<tr></tr>').appendTo($tbody);
+      rowCheckCell($tr, state, 'order', 'custom-' + row.order, true, false);
       $('<td class="review-order-no"></td>').text(row.order).appendTo($tr);
       var $inp = $('<input type="text" class="review-seal-input"/>')
           .attr('placeholder', '件题名').val(row.title || '')
@@ -757,7 +1203,7 @@ var ReviewConfigPanelUI = (function() {
     });
 
     if (!items.length && !state.order.custom.length) {
-      $('<tr></tr>').append($('<td colspan="5" class="review-combo-empty-cell"></td>')
+      $('<tr></tr>').append($('<td colspan="6" class="review-combo-empty-cell"></td>')
           .text('当前任务未下发件序基线（旧任务）；重新启动校审后按模板展示。'))
           .appendTo($tbody);
     }
@@ -787,6 +1233,274 @@ var ReviewConfigPanelUI = (function() {
         .text('导入基线（CSV）')
         .attr('title', '件序基线由平台模板库维护')
         .appendTo($btns);
+  }
+
+  // ---------------------------------------------------------------- 跨材料勾稽
+
+  /** 勾稽参数：勾稽范围 / 忽略大小写全半角 / 金额只比数值 */
+  function renderReconcileParams($list, state) {
+    var $line = $('<div class="review-param-line"></div>').appendTo($list);
+    var $scope = $('<select class="review-param-select"></select>')
+        .appendTo(paramField($line, '勾稽范围'));
+    [['volume', '全卷'], ['piece', '单件内']].forEach(function(opt) {
+      $('<option></option>').val(opt[0]).text(opt[1]).appendTo($scope);
+    });
+    $scope.val(sectionParam(state, 'reconcile', 'scope', 'volume'));
+    $scope.on('change', function() {
+      setSectionParam(state, 'reconcile', 'scope', String($(this).val()));
+    });
+    paramCheckbox($line, '忽略大小写 / 全半角',
+        sectionParam(state, 'reconcile', 'ignoreCase', true), function(v) {
+          setSectionParam(state, 'reconcile', 'ignoreCase', v);
+        });
+    paramCheckbox($line, '金额只比数值',
+        sectionParam(state, 'reconcile', 'amountNumeric', true), function(v) {
+          setSectionParam(state, 'reconcile', 'amountNumeric', v);
+        });
+  }
+
+  /** 判定状态文案：与设计稿「已开放 / 待字段 / 待开放 / 人工」一致 */
+  function statusText(status) {
+    if (status === 'enabled') {
+      return '已开放';
+    }
+    if (status === 'manual') {
+      return '人工';
+    }
+    if (status === 'wait_sign' || status === 'pending_sign') {
+      return '待签字能力';
+    }
+    if (status === 'wait_field' || status === 'field') {
+      return '待字段';
+    }
+    return '待开放';
+  }
+
+  /** 勾稽主表：复选框 / 检查项 / 涉及件 / 比对字段 / 严重级 / 判定状态 */
+  function renderReconcileTable($list, state) {
+    var section = templateSection(state, 'reconcile');
+    var checks = (section && section.checks) || [];
+    var $table = $('<table class="review-rule-table review-reconcile-table"></table>').appendTo($list);
+    var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
+    ['', '检查项', '涉及件', '比对字段', '严重级', '判定状态'].forEach(function(h) {
+      $('<th></th>').text(h).appendTo($hr);
+    });
+    var $tbody = $('<tbody></tbody>').appendTo($table);
+    checks.forEach(function(c, index) {
+      var status = c.status || 'pending';
+      var locked = status !== 'enabled';
+      var $tr = $('<tr></tr>').appendTo($tbody);
+      if (locked) {
+        $tr.addClass('review-rule-row-disabled');
+      }
+      rowCheckCell($tr, state, 'reconcile', rowIdOf(c, index),
+          c.enabled != null ? c.enabled : status === 'enabled', locked);
+      $('<td></td>').text(c.name || '').appendTo($tr);
+      $('<td class="review-rule-desc"></td>')
+          .text((c.pieces || []).join(' / ') || '—').appendTo($tr);
+      $('<td></td>').text((c.fields || []).join(' / ') || '—').appendTo($tr);
+      $('<td></td>').text(c.severity || '—').appendTo($tr);
+      $('<span class="review-rule-status"></span>')
+          .addClass(status === 'enabled' ? 'ok' : 'locked')
+          .text(statusText(status)).appendTo($('<td></td>').appendTo($tr));
+    });
+    if (!checks.length) {
+      $('<tr></tr>').append($('<td colspan="6" class="review-combo-empty-cell"></td>')
+          .text('当前任务未下发勾稽清单（旧任务）；重新启动校审后按模板展示。')).appendTo($tbody);
+    }
+    var $foot = $('<div class="review-complete-foot"></div>').appendTo($list);
+    $('<span class="review-template-hint"></span>')
+        .text('集合型规则始终全量重算，不参与增量。')
+        .appendTo($foot);
+    $('<button type="button" class="button review-template-btn" disabled="disabled"></button>')
+        .text('+ 添加勾稽项')
+        .attr('title', '勾稽项由平台规则库维护')
+        .appendTo($foot);
+  }
+
+  // ---------------------------------------------------------------- 卷级规范
+
+  /** 卷级参数：编页豁免清单 / 卷级判定状态（只读声明） */
+  function renderVolumeParams($list, state) {
+    var $line = $('<div class="review-param-line"></div>').appendTo($list);
+    $('<span class="review-param"></span>').appendTo($line)
+        .append($('<b></b>').text('编页豁免'))
+        .append($('<span></span>').text('：卷内目录 / 备考表 / 证物袋 / 卷底'));
+    $('<span class="review-param"></span>').appendTo($line)
+        .append($('<b></b>').text('卷级判定'))
+        .append($('<span></span>').text('：已启用（与件级校审分开）'));
+  }
+
+  /** 卷级主表：复选框 / 检查项 / 判定对象 / 参数 / 判定状态 */
+  function renderVolumeTable($list, state) {
+    var section = templateSection(state, 'volume');
+    var checks = (section && section.checks) || [];
+    var $table = $('<table class="review-rule-table review-volume-table"></table>').appendTo($list);
+    var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
+    ['', '检查项', '判定对象', '参数', '判定状态'].forEach(function(h) {
+      $('<th></th>').text(h).appendTo($hr);
+    });
+    var $tbody = $('<tbody></tbody>').appendTo($table);
+    checks.forEach(function(c, index) {
+      var status = c.status || 'pending';
+      var locked = status !== 'enabled';
+      var $tr = $('<tr></tr>').appendTo($tbody);
+      if (locked) {
+        $tr.addClass('review-rule-row-disabled');
+      }
+      rowCheckCell($tr, state, 'volume', rowIdOf(c, index),
+          c.enabled != null ? c.enabled : status === 'enabled', locked);
+      $('<td></td>').text(c.name || '').appendTo($tr);
+      $('<td></td>').text(c.target || '每卷').appendTo($tr);
+      $('<td class="review-rule-desc"></td>').text(c.param || '—').appendTo($tr);
+      $('<span class="review-rule-status"></span>')
+          .addClass(status === 'enabled' ? 'ok' : 'locked')
+          .text(statusText(status)).appendTo($('<td></td>').appendTo($tr));
+    });
+    if (!checks.length) {
+      $('<tr></tr>').append($('<td colspan="5" class="review-combo-empty-cell"></td>')
+          .text('当前任务未下发卷级清单（旧任务）；重新启动校审后按模板展示。')).appendTo($tbody);
+    }
+    var $foot = $('<div class="review-complete-foot"></div>').appendTo($list);
+    $('<span class="review-template-hint"></span>')
+        .text('副卷暂不支持卷级判定。')
+        .appendTo($foot);
+    $('<button type="button" class="button review-template-btn" disabled="disabled"></button>')
+        .text('+ 添加卷级检查项')
+        .attr('title', '卷级检查项由平台规则库维护')
+        .appendTo($foot);
+  }
+
+  // ---------------------------------------------------------------- 文书必备要素
+
+  /** 文书要素参数：启用 / 判定标准 / 聚合口径 / 日期列兼容 */
+  function renderDocumentParams($list, state) {
+    var $line = $('<div class="review-param-line"></div>').appendTo($list);
+    paramCheckbox($line, '启用文书必备要素核对',
+        sectionParam(state, 'document_element', 'enabled', true), function(v) {
+          setSectionParam(state, 'document_element', 'enabled', v);
+        });
+    var $std = $('<select class="review-param-select"></select>')
+        .appendTo(paramField($line, '判定标准'));
+    [['contract', '本次提交目录契约字段'], ['extract', '抽取项目字段']].forEach(function(opt) {
+      $('<option></option>').val(opt[0]).text(opt[1]).appendTo($std);
+    });
+    $std.val(sectionParam(state, 'document_element', 'standard', 'contract'));
+    $std.on('change', function() {
+      setSectionParam(state, 'document_element', 'standard', String($(this).val()));
+    });
+    var $agg = $('<select class="review-param-select"></select>')
+        .appendTo(paramField($line, '聚合口径'));
+    [['piece', '逐件'], ['volume', '逐卷']].forEach(function(opt) {
+      $('<option></option>').val(opt[0]).text(opt[1]).appendTo($agg);
+    });
+    $agg.val(sectionParam(state, 'document_element', 'aggregation', 'piece'));
+    $agg.on('change', function() {
+      setSectionParam(state, 'document_element', 'aggregation', String($(this).val()));
+    });
+    var $date = $('<select class="review-param-select"></select>')
+        .appendTo(paramField($line, '日期列兼容'));
+    [['docDate', '成文日期'], ['signDate', '落款日期']].forEach(function(opt) {
+      $('<option></option>').val(opt[0]).text(opt[1]).appendTo($date);
+    });
+    $date.val(sectionParam(state, 'document_element', 'dateField', 'docDate'));
+    $date.on('change', function() {
+      setSectionParam(state, 'document_element', 'dateField', String($(this).val()));
+    });
+  }
+
+  /** 文书要素主表：复选框 / 文书类型 / 题名模式 / 必备要素 */
+  function renderDocumentTable($list, state) {
+    var section = templateSection(state, 'documentElement');
+    var types = (section && section.docTypes) || [];
+    var $table = $('<table class="review-rule-table review-document-table"></table>').appendTo($list);
+    var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
+    ['', '文书类型', '题名模式', '必备要素'].forEach(function(h) {
+      $('<th></th>').text(h).appendTo($hr);
+    });
+    var $tbody = $('<tbody></tbody>').appendTo($table);
+    types.forEach(function(t, index) {
+      var pending = t.status === 'pending';
+      var $tr = $('<tr></tr>').appendTo($tbody);
+      if (pending) {
+        $tr.addClass('review-rule-row-disabled');
+      }
+      rowCheckCell($tr, state, 'document_element', rowIdOf(t, index),
+          pending ? false : t.enabled !== false, pending);
+      $('<td></td>').text(t.name || t.docType || '').appendTo($tr);
+      $('<td></td>').text(t.pattern || '—').appendTo($tr);
+      $('<td class="review-rule-desc"></td>')
+          .text((t.fields || []).join(' / ') || '—').appendTo($tr);
+    });
+    if (!types.length) {
+      $('<tr></tr>').append($('<td colspan="4" class="review-combo-empty-cell"></td>')
+          .text('当前任务未下发文书要素清单（旧任务）；重新启动校审后按模板展示。')).appendTo($tbody);
+    }
+  }
+
+  // ---------------------------------------------------------------- 内容组合类
+
+  /** 内容组合参数：件清单来源 / 无清单时 / 按件内容组合 */
+  function renderComboParams($list, state) {
+    var $line = $('<div class="review-param-line"></div>').appendTo($list);
+    var $src = $('<select class="review-param-select"></select>')
+        .appendTo(paramField($line, '件清单来源'));
+    // 仅「本次提交目录」生效；设计稿中的另外两种来源为占位，待后端支持后开放
+    [['catalog', '本次提交目录', false], ['project', '平台抽取项目（待开放）', true],
+      ['inline', '接口内联 presenceTemplate（待开放）', true]].forEach(function(opt) {
+      $('<option></option>').val(opt[0]).text(opt[1]).prop('disabled', opt[2]).appendTo($src);
+    });
+    $src.val(sectionParam(state, 'piece_combo', 'source', 'catalog'));
+    $src.on('change', function() {
+      setSectionParam(state, 'piece_combo', 'source', String($(this).val()));
+    });
+    $('<span class="review-param"></span>').appendTo($line)
+        .append($('<b></b>').text('无清单时'))
+        .append($('<span></span>').text('：不产生结果'));
+    paramCheckbox($line, '按件内容组合（默认不勾）',
+        sectionParam(state, 'piece_combo', 'combine', false), function(v) {
+          setSectionParam(state, 'piece_combo', 'combine', v);
+        });
+  }
+
+  /** 内容组合主表：复选框 / 件类型 / 期望组合 / 判定粒度 / 判定状态 */
+  function renderComboTable($list, state) {
+    var section = templateSection(state, 'pieceCombo');
+    var combos = (section && section.combos) || [];
+    var $table = $('<table class="review-rule-table review-combo-table"></table>').appendTo($list);
+    var $hr = $('<tr></tr>').appendTo($('<thead></thead>').appendTo($table));
+    ['', '件类型', '期望组合', '判定粒度', '判定状态'].forEach(function(h) {
+      $('<th></th>').text(h).appendTo($hr);
+    });
+    var $tbody = $('<tbody></tbody>').appendTo($table);
+    combos.forEach(function(c, index) {
+      var status = c.status || 'pending';
+      var locked = status !== 'enabled';
+      var $tr = $('<tr></tr>').appendTo($tbody);
+      if (locked) {
+        $tr.addClass('review-rule-row-disabled');
+      }
+      rowCheckCell($tr, state, 'piece_combo', rowIdOf(c, index),
+          c.enabled != null ? c.enabled : status === 'enabled', locked);
+      $('<td></td>').text(c.pieceType || '').appendTo($tr);
+      $('<td></td>').text(c.expect || '—').appendTo($tr);
+      $('<td></td>').text(c.granularity === 'page' ? '按页' : '按件').appendTo($tr);
+      $('<span class="review-rule-status"></span>')
+          .addClass(status === 'enabled' ? 'ok' : 'locked')
+          .text(statusText(status)).appendTo($('<td></td>').appendTo($tr));
+    });
+    if (!combos.length) {
+      $('<tr></tr>').append($('<td colspan="5" class="review-combo-empty-cell"></td>')
+          .text('当前任务未下发组合清单（旧任务）；重新启动校审后按模板展示。')).appendTo($tbody);
+    }
+    var $foot = $('<div class="review-complete-foot"></div>').appendTo($list);
+    $('<span class="review-template-hint"></span>')
+        .text('未绑定项目时本页签不计入结果。')
+        .appendTo($foot);
+    $('<button type="button" class="button review-template-btn" disabled="disabled"></button>')
+        .text('绑定抽取项目')
+        .attr('title', '抽取项目随校审任务下发绑定')
+        .appendTo($foot);
   }
 
   /** 日期链与办理时限：只读声明（成文日期由提交目录带入后才开始判定） */
@@ -840,6 +1554,26 @@ var ReviewConfigPanelUI = (function() {
   function renderTemplateRow($tabs, state, rerender) {
     var $parent = $tabs.parent();
     var $row = $parent.children('.review-template-row');
+    // 选项集模式：模板由平台注册并下发，这里只读回显，不再提供本地模板下拉
+    if (optionMode(state)) {
+      if (!$row.length) {
+        $row = $('<div class="review-template-row"></div>').prependTo($parent);
+        $('<div class="review-template-line"></div>').appendTo($row);
+        $('<div class="review-template-meta"></div>').appendTo($row);
+      }
+      var meta = state.templateMeta || {};
+      var name = meta.name || state.templateId || '平台下发选项集';
+      var line = '选项集：' + name
+          + (state.templateId ? '（' + state.templateId
+              + (state.templateVersion ? '@' + state.templateVersion : '') + '）' : '')
+          + ' · 共 ' + state.options.length + ' 个检查项';
+      $row.find('.review-template-line').text(line)
+          .append($('<span class="review-template-hint"></span>')
+              .text(' 逐项勾选并调参后点「保存」，对之后启动的校审生效。'));
+      $row.find('.review-template-meta')
+          .text('判定输入：本次提交目录（只读） · 参数取值来自平台模板，可逐项调整');
+      return;
+    }
     if (!$row.length) {
       $row = $('<div class="review-template-row"></div>').prependTo($parent);
       var $line1 = $('<div class="review-template-line"></div>').appendTo($row);
@@ -1041,6 +1775,33 @@ var ReviewConfigPanelUI = (function() {
 
   /** 已勾选规则（仅已启用规则可能被勾选），后端 start / save-rules 的 rules 参数结构 */
   function collect(state) {
+    // 选项集模式：逐项开关 + 逐项参数都随规则落盘（params 与平台 ruleParams 同构）
+    if (optionMode(state)) {
+      var picked = [];
+      (state.options || []).forEach(function(opt) {
+        if (!opt || !opt.key || opt.open === false || !state.checked[opt.key]) {
+          return;
+        }
+        var item = { category: categoryNameOf(opt), key: opt.key, name: opt.name || opt.key };
+        var params = paramValuesOf(state, opt.key);
+        if (params) {
+          item.params = params;
+        }
+        picked.push(item);
+      });
+      // 页签级参数（签章置信度/覆盖粒度、完备性阈值等）同样随规则落盘，
+      // 挂在首条规则上；后端 parseRules 只取 key/name，未知字段原样保留，重开页面回填。
+      if (picked.length) {
+        picked[0].options = {
+          complete: state.params,
+          seal: state.seal,
+          order: state.order,
+          rowChecks: state.rowChecks,
+          sections: state.sectionParams
+        };
+      }
+      return picked;
+    }
     var items = [];
     categories().forEach(function(cat) {
       cat.rules.forEach(function(rule) {

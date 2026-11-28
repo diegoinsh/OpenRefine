@@ -65,6 +65,12 @@ public final class PartyTitleComposer {
         }
         for (TitleSplitter.Piece piece : pieces) {
             String title = piece.title == null ? "" : piece.title.trim();
+            // 四级题名已由 canonicalize 按客户词表归一过（如 民事诉状→起诉状）时以它为文种基础；
+            // 否则用纸面题名。规则只在这里拼方别/当事人，不再回头改写 title。
+            String base = trimToEmpty(piece.level4Title);
+            if (base.isEmpty()) {
+                base = title;
+            }
             String side = null;
             String name = "";
 
@@ -93,7 +99,7 @@ public final class PartyTitleComposer {
             // 2) 题名自带方别（「授权委托书（原告）」「原告举证材料」）
             if (side == null) {
                 for (String candidate : SIDES) {
-                    if (title.contains(candidate)) {
+                    if (title.contains(candidate) || base.contains(candidate)) {
                         side = candidate;
                         List<String> names = roles.getOrDefault(candidate, new ArrayList<>());
                         name = names.size() == 1 ? names.get(0) : "";
@@ -117,7 +123,7 @@ public final class PartyTitleComposer {
                 }
             }
 
-            String docType = stripPartyPrefix(title, side, name);
+            String docType = stripPartyPrefix(base, side, name);
             if (side != null) {
                 piece.partySide = side;
                 piece.partyName = name;
@@ -127,7 +133,7 @@ public final class PartyTitleComposer {
                 piece.level4Title = (side + name + docType).trim();
                 piece.titleSource = "mixed";
             } else {
-                piece.level4Title = title;
+                piece.level4Title = base;
                 if (piece.titleSource.isEmpty()) {
                     piece.titleSource = "model";
                 }

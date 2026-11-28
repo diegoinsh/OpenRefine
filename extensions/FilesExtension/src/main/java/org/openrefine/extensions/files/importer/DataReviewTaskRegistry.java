@@ -48,7 +48,12 @@ public final class DataReviewTaskRegistry {
         synchronized (LOCK) {
             Map<String, Object> data = read();
             data.put(String.valueOf(projectId), new LinkedHashMap<>(fields));
-            write(data);
+            // 建项目时登记失败必须上报：否则项目只在内存、历史列表无记录，
+            // 调用方却拿到成功响应（重启后结果全丢）。
+            if (!write(data)) {
+                throw new IllegalStateException("校审任务登记表写入失败：" + file().getAbsolutePath()
+                        + "（引擎数据目录不可写）");
+            }
         }
     }
 
@@ -133,11 +138,13 @@ public final class DataReviewTaskRegistry {
         }
     }
 
-    private static void write(Map<String, Object> data) {
+    private static boolean write(Map<String, Object> data) {
         try {
             mapper.writerWithDefaultPrettyPrinter().writeValue(file(), data);
+            return true;
         } catch (Exception e) {
             logger.warn("校审任务登记表写入失败", e);
+            return false;
         }
     }
 
