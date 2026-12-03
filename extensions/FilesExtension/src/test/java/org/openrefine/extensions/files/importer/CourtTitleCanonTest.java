@@ -22,7 +22,10 @@ public class CourtTitleCanonTest {
         return p;
     }
 
-    /** 纸面简写按客户编目词表改写成规范名；真值里本身就是条目的名字不得改写 */
+    /**
+     * 纸面简写按客户编目词表改写到 {@code level4Title}；{@code title} 保留纸面原文
+     * （2026-11-28 口径：题名列只放纸面标题，别名归一结果进四级题名）。
+     */
     @Test
     public void aliasesAreCanonicalized() {
         List<TitleSplitter.Piece> pieces = new ArrayList<>();
@@ -35,14 +38,16 @@ public class CourtTitleCanonTest {
 
         BatchExtractionManager.canonicalizePieceTitles(pieces, "一审");
 
-        Assert.assertEquals(pieces.get(0).title, "起诉状");
-        Assert.assertEquals(pieces.get(1).title, "开庭传票");
+        Assert.assertEquals(pieces.get(0).title, "民事诉状");
+        Assert.assertEquals(pieces.get(0).level4Title, "起诉状");
+        // 「传票」本身就是客户四级文种，不得改写成三级名「开庭传票」
+        Assert.assertEquals(pieces.get(1).level4Title, "传票");
         // 客户 Word 第 565 行条项名是「法庭笔录」，不是「庭审笔录」
-        Assert.assertEquals(pieces.get(2).title, "法庭笔录");
+        Assert.assertEquals(pieces.get(2).level4Title, "法庭笔录");
         // 「调查笔录」「调解笔录」在客户 CSV 里各是独立条目，不并入上级条项
-        Assert.assertEquals(pieces.get(3).title, "调查笔录");
-        Assert.assertEquals(pieces.get(4).title, "调解笔录");
-        Assert.assertEquals(pieces.get(5).title, "送达地址确认书");
+        Assert.assertEquals(pieces.get(3).level4Title, "调查笔录");
+        Assert.assertEquals(pieces.get(4).level4Title, "调解笔录");
+        Assert.assertEquals(pieces.get(5).level4Title, "送达地址确认书");
     }
 
     /** 两份客户真值都查不到的名字（仲裁类、价格认定）不得作为改写目标 */
@@ -54,22 +59,23 @@ public class CourtTitleCanonTest {
 
         BatchExtractionManager.canonicalizePieceTitles(pieces, "一审");
 
-        Assert.assertEquals(pieces.get(0).title, "仲裁裁决书");
-        Assert.assertEquals(pieces.get(1).title, "认定结论书");
+        Assert.assertEquals(pieces.get(0).level4Title, "仲裁裁决书");
+        Assert.assertEquals(pieces.get(1).level4Title, "认定结论书");
     }
 
-    /** 非税收入一般缴款书的条项名随审级改写 */
+    /** 非税收入一般缴款书的条项名随审级改写（写入四级题名，纸面题名不动） */
     @Test
     public void receiptTitleDependsOnTrialLevel() {
         List<TitleSplitter.Piece> first = new ArrayList<>();
         first.add(piece("非税收入一般缴款书", 6, 6));
         BatchExtractionManager.canonicalizePieceTitles(first, "一审");
-        Assert.assertEquals(first.get(0).title, "一审案件受理费缴费凭证");
+        Assert.assertEquals(first.get(0).title, "非税收入一般缴款书");
+        Assert.assertEquals(first.get(0).level4Title, "一审案件受理费缴费凭证");
 
         List<TitleSplitter.Piece> second = new ArrayList<>();
         second.add(piece("非税收入一般缴款书", 6, 6));
         BatchExtractionManager.canonicalizePieceTitles(second, "二审");
-        Assert.assertEquals(second.get(0).title, "上诉案件受理费缴费凭证");
+        Assert.assertEquals(second.get(0).level4Title, "上诉案件受理费缴费凭证");
     }
 
     /** 「起诉书」是四级编目模板里的合法原题名，规范化不得改写（模板渲染为「原告{原告}起诉书」） */

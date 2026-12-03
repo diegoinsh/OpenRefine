@@ -53,6 +53,12 @@ public class AimpLlmClient {
      * SDK 的 {@code AimpFields} 尚未收录该键（跨仓发版联动），先在本地定义。
      */
     public static final String QUALITY_FEATURES = "quality_features";
+    /**
+     * 证据清单解析结果（可选，grounding 路线 {code evidence_list}）：本页为当事人提交的
+     * 「证据目录/证据清单」时，AIMP 把表体结构化后随页级结果回传。同 {@link #QUALITY_FEATURES}，
+     * SDK 的 {@code AimpFields} 尚未收录，先在本地定义。
+     */
+    public static final String EVIDENCE_LIST = "evidence_list";
     private final AimpTransport transport;
 
     public AimpLlmClient(String serviceUrl) {
@@ -328,6 +334,21 @@ public class AimpLlmClient {
                         && dataNode.get(AimpFields.RESULTS).isObject()) {
                     dataNode.get(AimpFields.RESULTS).fields().forEachRemaining(e -> {
                         JsonNode info = e.getValue();
+                        if (info != null && info.isObject()) {
+                            // 顶层 results 只含请求的要素；AIMP 在 grounding 链路自动追加的
+                            // doc_type（页级文种）在顶层可能是空串、只在 data.results 有值。
+                            // 不补进 values，分件请求的 pages[].docType 就恒为空，件名只能
+                            // 退回纸面题名（BJ01 结婚证内页首行「持证人」被当成件名与四级题名）。
+                            // 口径：data 的非空值可覆盖顶层的空值；顶层非空值不被覆盖。
+                            String key = e.getKey();
+                            String value = info.path("value").asText("");
+                            if (!value.trim().isEmpty()) {
+                                String existing = result.values.get(key);
+                                if (existing == null || existing.trim().isEmpty()) {
+                                    result.values.put(key, value);
+                                }
+                            }
+                        }
                         if (info != null && info.isObject() && info.has(AimpFields.CONFIDENCE)) {
                             result.confidences.put(e.getKey(),
                                     info.get(AimpFields.CONFIDENCE).asDouble(0.0));
@@ -358,8 +379,7 @@ public class AimpLlmClient {
                 }
                 result.skipped = payload.path(AimpFields.PROCESSING_MODE).asText("")
                         .startsWith("single_page_skipped");
-                result.pageType = payload.path(AimpFields.DOCUMENT_STATUS)
-                        .path(AimpFields.PAGE_TYPE).asText("");
+                result.pageType = pageTypeOf(payload);
                 // 层3 候选页信号：跳过的页会回带 page_status.full_evidence（全文痕迹）与
                 // page_status.text_length（OCR 文本长度）。两者随页序收集，分件后交给
                 // /extract/piece-integrity 做优先级排序与正则预筛
@@ -377,6 +397,13 @@ public class AimpLlmClient {
                 if (layoutTitles.isObject()) {
                     JsonNode trc = layoutTitles.path(AimpFields.TITLE_REGION_COUNT);
                     if (trc.isNumber()) result.titleRegionCount = trc.asInt(0);
+                }
+                // 证据清单（可选，grounding 专用）：本页若是当事人提交的「证据目录/证据清单」，
+                // AIMP 把表体结构化后随页级结果回传，供 OR 融合层定件名与边界。
+                // 旧版 AIMP 或 ollama 路线不返回该键，此时保持 null，后续逻辑完全不受影响。
+                JsonNode evidenceListNode = payload.path(EVIDENCE_LIST);
+                if (evidenceListNode.isObject()) {
+                    result.evidenceList = EvidenceList.fromJson(evidenceListNode);
                 }
                 result.success = true;
             } else {
@@ -416,6 +443,22 @@ public class AimpLlmClient {
             r.error = e.getMessage() == null ? e.toString() : e.getMessage();
         }
         return r;
+    }
+
+    /**
+     * 读取页型：优先 document_status.page_type，缺失时回退 page_status.page_type。
+     *
+     * <p>实测 AIMP 同步响应里 document_status 常是空对象，真正的页型在 page_status
+     * （「signature_page」「content_page」等）。旧逻辑只读前者，页型恒为空，
+     * 落款页会被当成新件首页、按 doc_type 变化切件（AH01 起诉状 0004 被切成独立件）。</p>
+     */
+    static String pageTypeOf(JsonNode payload) {
+        if (payload == null) return "";
+        String type = payload.path(AimpFields.DOCUMENT_STATUS).path(AimpFields.PAGE_TYPE).asText("");
+        if (type.isEmpty()) {
+            type = payload.path("page_status").path("page_type").asText("");
+        }
+        return type;
     }
 
     /** 把 /task/{taskId} 返回的 result 解析为提取结果（结构与同步响应中的 results 一致） */
@@ -912,7 +955,90 @@ public class AimpLlmClient {
         public Map<String, JsonNode> qualityFeatures = new LinkedHashMap<>();
         /** 页级候选：要素 key → 该要素在各页出现的取值与置信度（多页任务才有） */
         public Map<String, List<ElementCandidate>> candidates = new LinkedHashMap<>();
+        /**
+         * 本页的证据清单解析结果（可选，grounding 专用）：本页不是「证据目录/证据清单」、
+         * 旧版 AIMP 或 ollama 路线时均为 null。由分件融合层消费，不落盘。
+         */
+        public EvidenceList evidenceList;
         public String error;
+    }
+
+    /** 证据清单页的结构化结果（AIMP {@code evidence_list} 的镜像，字段一一对应） */
+    public static class EvidenceList {
+        /** 是否判定为清单页（解析失败/非清单时为 false，此时 rows 为空） */
+        public boolean isList;
+        /** 清单页标题（取页面上的「证据目录/证据清单」等词）；取不到时为空串 */
+        public String title = "";
+        /** 清单提交人方别（AIMP 从「提交人：原告/被告」栏解析）；认不出为空串 */
+        public String party = "";
+        /** 清单表体逐行；顺序即纸面阅读顺序 */
+        public List<EvidenceRow> rows = new ArrayList<>();
+        /** 表头识别置信度（0~1） */
+        public double headerConfidence;
+        /** 整页解析置信度（0~1） */
+        public double parseConfidence;
+        /** 清单页自身的四级题名（AIMP 按客户词表映射，如「证据清单」）；缺失为空串 */
+        public String level4Title = "";
+        /** 清单页自身的材料类别（如「原告举证材料」）；缺失为空串 */
+        public String level3Title = "";
+        /**
+         * 清单是否可信（AIMP 判定：行数足够且表头含「名称+页数」）。
+         * 旧版 AIMP 不返回该字段时按 true 处理，保持既有行为。
+         */
+        public boolean trusted = true;
+
+        /** 容错解析：任何字段缺失/类型不符都退化为缺省值，绝不抛异常。 */
+        public static EvidenceList fromJson(JsonNode node) {
+            EvidenceList list = new EvidenceList();
+            if (node == null || !node.isObject()) return list;
+            list.isList = node.path("is_list").asBoolean(false);
+            list.title = node.path("title").asText("");
+            list.party = node.path("party").asText("");
+            list.headerConfidence = node.path("header_confidence").asDouble(0.0);
+            list.parseConfidence = node.path("parse_confidence").asDouble(0.0);
+            list.level4Title = node.path("level4Title").asText("");
+            list.level3Title = node.path("level3Title").asText("");
+            // 旧版 AIMP 无 trusted 字段：缺省视为可信，避免升级前证据清单整体失效
+            list.trusted = !node.has("trusted") || node.path("trusted").asBoolean(false);
+            JsonNode rowsNode = node.path("rows");
+            if (rowsNode.isArray()) {
+                for (JsonNode rowNode : rowsNode) {
+                    if (rowNode == null || !rowNode.isObject()) continue;
+                    EvidenceRow row = new EvidenceRow();
+                    row.seq = rowNode.path("seq").asInt(0);
+                    row.nameRaw = rowNode.path("name_raw").asText("");
+                    row.pagesText = rowNode.path("pages_text").asText("");
+                    row.pageCount = rowNode.hasNonNull("page_count") && rowNode.get("page_count").isNumber()
+                            ? rowNode.get("page_count").asInt() : null;
+                    row.source = rowNode.path("source").asText("");
+                    row.purpose = rowNode.path("purpose").asText("");
+                    row.level4Title = rowNode.path("level4Title").asText("");
+                    row.level3Title = rowNode.path("level3Title").asText("");
+                    list.rows.add(row);
+                }
+            }
+            return list;
+        }
+    }
+
+    /** 证据清单的一行（一份证据） */
+    public static class EvidenceRow {
+        /** 序号（纸面编号，缺失/非数字为 0） */
+        public int seq;
+        /** 证据名称原文（未清洗；清洗属于 OR 融合层职责） */
+        public String nameRaw = "";
+        /** 页数/页码原文（未解析） */
+        public String pagesText = "";
+        /** 解析出的页数；解析不出为 null */
+        public Integer pageCount;
+        /** 来源列 */
+        public String source = "";
+        /** 证明对象/内容列 */
+        public String purpose = "";
+        /** 四级题名（AIMP 按客户 l1-catalog 映射的证据名称规范名）；缺失为空串 */
+        public String level4Title = "";
+        /** 材料类别（AIMP 映射的三级材料类别）；缺失为空串 */
+        public String level3Title = "";
     }
 
     /** 某要素在某一页上的取值（page 为该文件/文件夹内的 1 起页序） */

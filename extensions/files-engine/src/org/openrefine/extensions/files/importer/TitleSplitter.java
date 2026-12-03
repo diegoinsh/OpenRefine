@@ -192,6 +192,25 @@ public class TitleSplitter {
     private static final Pattern TRAILING_BRACKET = Pattern.compile("[（(][^（）()]*[）)]\\s*$");
 
     /**
+     * 「一份一页、按对象各自成件」的表单文种（2026-12-01 用户口径：非证据清单材料
+     * 一律按对象切分）。这类表单对原、被告各制一份，每份都占一个顺序号；相邻两页
+     * 同题名时不得按「同题名即同一件」合并，否则真值的两件会被并成一件。
+     *
+     * <p>不能靠 (当事人, 对象) 兜底：页级没抽到当事人/对象时 {@code objectsCompatible}
+     * 按「不确定不合并也不切」处理，会并成一件（实测 BJ01/AH01 的原告、被告两份
+     * 《送达地址确认书》并成 [11-12]），只有显式列名才能确定性切开。
+     */
+    private static final String[] PER_OBJECT_FORM_TITLES = {"送达地址确认书"};
+
+    private static boolean isPerObjectForm(String normTitle) {
+        if (normTitle == null || normTitle.isEmpty()) return false;
+        for (String word : PER_OBJECT_FORM_TITLES) {
+            if (normTitle.contains(word)) return true;
+        }
+        return false;
+    }
+
+    /**
      * 带「件首双重证据」门控的四级口径分件。
      *
      * <p>证据（题名置信度／版面标题块）任一缺失时退化为不门控——保持与旧调用方一致：
@@ -213,6 +232,9 @@ public class TitleSplitter {
             String title = raw == null ? "" : raw.trim();
             // 页码/角标类纯数字题名不是文种，按无题名处理（续页）
             if (isNoiseTitle(title)) title = "";
+            // 「附：…」附件页属于前一件：题名清空后按续页并回，避免把附件切出来
+            // 后又用正文词（「项目」）当件名（AH01-2026-M1-0298 调解协议 0071-0072 实测）
+            if (isAttachmentHeading(title)) title = "";
             String party = elementAt(pageParties, i);
             String object = elementAt(pageObjects, i);
             if (current == null) {
@@ -276,6 +298,8 @@ public class TitleSplitter {
         String b = normalize(title);
         if (a.isEmpty() || b.isEmpty()) return true;
         if (!(a.equals(b) || a.contains(b) || b.contains(a))) return false;
+        // 「一份一页、按对象各自成件」的表单：相邻同题名页各自成件，不按同题名合并
+        if (isPerObjectForm(a) && isPerObjectForm(b)) return false;
         return compatible(prevParty, party)
                 && objectsCompatible(prevTitle, title, prevObject, object);
     }
@@ -355,7 +379,27 @@ public class TitleSplitter {
     public static boolean isNoiseTitle(String title) {
         String n = normalize(title);
         if (n.isEmpty()) return false;
-        return n.matches("\\d{1,4}");
+        if (n.matches("\\d{1,4}")) return true;
+        // 表格列名（「项目」「金额」「合计」…）不是文书标题：正文表格首行常被模型当题名，
+        // 会把「附：…」附件标题挤掉并误切一件（AH01-2026-M1-0298 页 72 实测）。
+        if (TABLE_HEADER_TITLES.contains(n)) return true;
+        // 纯符号行（OCR 把整行读成「*×」「￥*」）没有辨识度，按无题名处理（续页），
+        // 否则会凭空切出一个符号件，且阻断页级文种补题名（FJ01/HN02 实测）。
+        return !n.matches(".*[0-9a-zA-Z\\u4e00-\\u9fff].*");
+    }
+
+    private static final Set<String> TABLE_HEADER_TITLES = new HashSet<>(Arrays.asList(
+            "项目", "金额", "合计", "小计", "备注", "序号", "名称", "日期", "时间",
+            "签字", "签名", "盖章", "页码", "数量", "单价", "规格", "单位", "内容", "说明"));
+
+    /** 「附：财产交割与履行确认」「附件1 …」这类页面是所属文书的附件，不另起一件。 */
+    public static boolean isAttachmentHeading(String title) {
+        if (title == null) return false;
+        String t = title.trim();
+        if (t.isEmpty()) return false;
+        return t.matches("^附\\s*[：:]?.*") || t.matches("^附件\\s*[0-9一二三四五六七八九十]*.*")
+                || t.matches("^附表\\s*[0-9一二三四五六七八九十]*.*")
+                || t.matches("^附页\\s*[0-9一二三四五六七八九十]*.*");
     }
 
     /**
@@ -374,7 +418,37 @@ public class TitleSplitter {
         String t = title.trim();
         if (t.isEmpty()) return "";
         if (isNoiseTitle(t)) return "";
-        return stripTrailingBracket(t);
+        return toSimplified(stripTrailingBracket(t));
+    }
+
+    /**
+     * 常见繁体字形 → 简体。页级 OCR 偶发把「学/医/证」等识别成繁体，诉讼档案是简体语境，
+     * 件题名统一转简体，避免同一文种出现两种写法、导致词表匹配失败
+     * （实测 AH01 的「出生医學证明」）。
+     */
+    private static final String TRAD_SRC =
+            "學醫證書記錄筆檢報議審訴訟請權義務關團體營業執決續認調據檔歸冊頁編號費繳納稅額產貸還銀帳傳喚簽複囑託陳釋";
+    private static final String TRAD_DST =
+            "学医证书记录笔检报议审诉讼请权义务关团体营业执决续认调据档归册页编号费缴纳税额产贷还银账传唤签复嘱托陈释";
+
+    /**
+     * 繁体字形转简体（公开给件名/证据名等其它写回路径复用）。
+     *
+     * <p>只逐字替换 {@link #TRAD_SRC} 里的字形，不做括号/空白清洗——证据清单里的
+     * 「营业执照（副本）」这类保留型括注需要原样保留，不能套 {@link #cleanTitle}。
+     */
+    public static String normalizeTraditional(String text) {
+        return toSimplified(text);
+    }
+
+    private static String toSimplified(String text) {
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            int idx = TRAD_SRC.indexOf(c);
+            sb.append(idx >= 0 ? TRAD_DST.charAt(idx) : c);
+        }
+        return sb.toString();
     }
 
     /** 循环剥掉题名尾部的括号补注（「xx（1）（副本）」这类多重后缀一并去掉）。 */
@@ -511,6 +585,10 @@ public class TitleSplitter {
                 if (norm.isEmpty()) {
                     // 本页无题名（卷宗封面、卷内目录、正文续页等）→ 归入当前件
                     newPiece = false;
+                } else if (isPerObjectForm(norm) && isPerObjectForm(currentNorm)) {
+                    // 「一份一页、按对象各自成件」的表单：相邻同题名页各自成件，
+                    // 相似度恒为 1 也不能并（否则原告、被告两份并成一件）
+                    newPiece = true;
                 } else if (currentNorm.isEmpty()) {
                     // 当前件尚未取得题名，而本页有题名 → 按调用方策略决定是否另起一件
                     newPiece = splitWhenCurrentUntitled;

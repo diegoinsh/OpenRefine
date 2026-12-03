@@ -19,6 +19,7 @@ import java.io.File;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
@@ -454,6 +455,15 @@ public class BatchExtractionManager {
          */
         private final Map<String, Map<String, Set<Integer>>> roleNamePieces = new LinkedHashMap<>();
         /**
+         * 责任者出现件数/件序号：与当事人、角色栏姓名一起喂给卷级实体注册表。
+         * 实体的同一性不能只看当事人列——营业执照等证照的责任者只在件级出现，
+         * 若封面 OCR 少一笔（「闽建／间建」），只有把责任者也作为观察值才能归并。
+         */
+        private final Map<String, Integer> responsiblePartyCounts = new LinkedHashMap<>();
+        private final Map<String, Set<Integer>> responsiblePartyPieces = new LinkedHashMap<>();
+        /** 卷级实体注册表：resolveElements 中构建，供列归并与角色栏校验共用 */
+        private VolumeEntityRegistry entityRegistry;
+        /**
          * 卷级「代理人」列：取第一个非空代理人类角色的名单，不跨角色并集。
          *
          * <p>代理人不在卷级当事人名单里（其来源是 AIMP 独立结果键 {@code agent_roles}），
@@ -539,6 +549,9 @@ public class BatchExtractionManager {
             if (responsibleParty != null && !responsibleParty.trim().isEmpty()) {
                 String rp = responsibleParty.trim();
                 responsibleParties.add(rp);
+                // 责任者也是实体观察值：证照/文书责任者与封面名单的一字之差要靠注册表归并
+                responsiblePartyCounts.merge(rp, 1, Integer::sum);
+                responsiblePartyPieces.computeIfAbsent(rp, k -> new LinkedHashSet<>()).add(pieceCount);
                 // 识别制作机关是否为法院：全称含"法院"，也兼容"××中院""××高院"这类简称
                 if (rp.contains("法院") || rp.endsWith("中院") || rp.endsWith("高院")) {
                     courtCounts.merge(rp, 1, Integer::sum);
@@ -688,6 +701,69 @@ public class BatchExtractionManager {
         }
 
         /**
+         * 构建卷级实体注册表（EntityObservation → CanonicalEntity）。
+         *
+         * <p>观察值三路汇总：卷级当事人列、角色栏各角色姓名、件级责任者。计数与
+         * 「出现过哪些件」一并传入，由注册表统一按「统一容错 + 从未共件 + 多数票」
+         * 选举规范名与别名——不再在每处各写一套编辑距离规则。</p>
+         */
+        private void buildEntityRegistry() {
+            Map<String, Integer> counts = new LinkedHashMap<>();
+            Map<String, Set<Integer>> occurrences = new LinkedHashMap<>();
+            mergeObservations(counts, occurrences, partyNameCounts, partyNamePieces, 1);
+            for (Map<String, Set<Integer>> byName : roleNamePieces.values()) {
+                for (Map.Entry<String, Set<Integer>> e : byName.entrySet()) {
+                    int times = Math.max(1, e.getValue() == null ? 1 : e.getValue().size());
+                    for (int i = 0; i < times; i++) {
+                        mergeObservation(counts, occurrences, e.getKey(), e.getValue(), 1);
+                    }
+                }
+            }
+            // 责任者（证照/文书印面名称）比封面手写/OCR 名单更可信：权重 3，
+            // 既用于平票裁决，也让「真实登记名」在多数票里胜出（FJ01 闽建/间建）。
+            mergeObservations(counts, occurrences, responsiblePartyCounts, responsiblePartyPieces, 3);
+            // 责任者（印面名称）作为权威来源：计数冲突与共现时都以印面名为准
+            entityRegistry = VolumeEntityRegistry.build(counts, occurrences,
+                    new LinkedHashSet<>(responsiblePartyCounts.keySet()));
+            if (entityRegistry.hasAliases()) {
+                StringBuilder detail = new StringBuilder();
+                for (VolumeEntityRegistry.Entity entity : entityRegistry.entities()) {
+                    if (detail.length() > 0) detail.append("；");
+                    detail.append(entity.canonical).append(" ← ").append(entity.aliases);
+                }
+                logger.info("卷 {} 实体注册表归并 {} 组：{}", folderPath,
+                        entityRegistry.entities().size(), detail);
+            }
+        }
+
+        private static void mergeObservations(Map<String, Integer> counts,
+                                              Map<String, Set<Integer>> occurrences,
+                                              Map<String, Integer> srcCounts,
+                                              Map<String, Set<Integer>> srcOccurrences,
+                                              int weight) {
+            for (Map.Entry<String, Integer> e : srcCounts.entrySet()) {
+                // 计数按「源次数 × 来源权重」累加，保持原有的件数语义
+                for (int i = 0; i < Math.max(1, e.getValue() == null ? 1 : e.getValue()); i++) {
+                    mergeObservation(counts, occurrences, e.getKey(),
+                            srcOccurrences.get(e.getKey()), weight);
+                }
+            }
+        }
+
+        private static void mergeObservation(Map<String, Integer> counts,
+                                             Map<String, Set<Integer>> occurrences,
+                                             String name, Collection<Integer> marks,
+                                             int weight) {
+            if (name == null || name.trim().isEmpty()) return;
+            String key = name.trim();
+            counts.merge(key, Math.max(1, weight), Integer::sum);
+            // marks 只用来记录「出现过哪些件」，计数由调用方按源次数 × 权重给出
+            if (marks != null && !marks.isEmpty()) {
+                occurrences.computeIfAbsent(key, k -> new LinkedHashSet<>()).addAll(marks);
+            }
+        }
+
+        /**
          * 当事人名单去噪：以「件间一致性」为判据，而非固定阈值。
          *
          * 卷内只要有重复出现的当事人，就说明存在可对照的一致性信号——此时只出现在一个件上的
@@ -724,29 +800,13 @@ public class BatchExtractionManager {
          */
         private List<String> mergePartyNames(List<String> names) {
             if (names.size() < 2) return names;
+            if (entityRegistry == null) return names;
             Map<String, String> redirect = new LinkedHashMap<>();
             for (String name : names) {
-                String matched = null;
-                int matchedCount = 0;
-                boolean ambiguous = false;
-                int ownCount = partyNameCounts.getOrDefault(name, 0);
-                for (String other : names) {
-                    if (other.equals(name)) continue;
-                    // 只认等长的「一字之差」（替换），不比插入/删除，避免把名字长短不同的人并掉
-                    if (other.length() != name.length()) continue;
-                    if (editDistance(name, other) != 1) continue;
-                    if (shareAnyPiece(name, other)) continue;
-                    int otherCount = partyNameCounts.getOrDefault(other, 0);
-                    if (otherCount <= ownCount) continue;
-                    if (otherCount > matchedCount) {
-                        matched = other;
-                        matchedCount = otherCount;
-                        ambiguous = false;
-                    } else if (otherCount == matchedCount) {
-                        ambiguous = true;
-                    }
+                String canonical = entityRegistry.canonicalOf(name);
+                if (canonical != null && !canonical.isEmpty() && !canonical.equals(name)) {
+                    redirect.put(name, canonical);
                 }
-                if (matched != null && !ambiguous) redirect.put(name, matched);
             }
             if (redirect.isEmpty()) return names;
             // 来源页一并迁到纠正后的名字上，卷级行的点击定位不丢页
@@ -759,47 +819,7 @@ public class BatchExtractionManager {
                 }
                 elementPageSources.put("dangshiren", rebuilt);
             }
-            Set<String> merged = new LinkedHashSet<>();
-            for (String name : names) {
-                String target = name;
-                Set<String> guard = new LinkedHashSet<>();
-                while (redirect.containsKey(target) && guard.add(target)) {
-                    target = redirect.get(target);
-                }
-                merged.add(target);
-            }
-            return new ArrayList<>(merged);
-        }
-
-        /** 两个名字是否在同一件里出现过；共现 ⇒ 是两个不同的人，不可能是彼此的错字 */
-        private boolean shareAnyPiece(String a, String b) {
-            Set<Integer> piecesA = partyNamePieces.get(a);
-            Set<Integer> piecesB = partyNamePieces.get(b);
-            if (piecesA == null || piecesB == null) return false;
-            Set<Integer> small = piecesA.size() <= piecesB.size() ? piecesA : piecesB;
-            Set<Integer> big = small == piecesA ? piecesB : piecesA;
-            for (Integer piece : small) {
-                if (big.contains(piece)) return true;
-            }
-            return false;
-        }
-
-        /** 逐字符 Levenshtein 距离：人名只有 2~4 字，直接算即可 */
-        private static int editDistance(String a, String b) {
-            int[] prev = new int[b.length() + 1];
-            for (int j = 0; j <= b.length(); j++) {
-                prev[j] = j;
-            }
-            for (int i = 1; i <= a.length(); i++) {
-                int[] cur = new int[b.length() + 1];
-                cur[0] = i;
-                for (int j = 1; j <= b.length(); j++) {
-                    int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
-                    cur[j] = Math.min(Math.min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
-                }
-                prev = cur;
-            }
-            return prev[b.length()];
+            return entityRegistry.canonicalList(names);
         }
 
         /**
@@ -828,6 +848,7 @@ public class BatchExtractionManager {
 
         /** 汇总落定：众数类要素取出现件数最多的取值，当事人取并集。幂等，可重复调用 */
         void resolveElements() {
+            buildEntityRegistry();
             for (Map.Entry<String, Map<String, Integer>> entry : elementCounts.entrySet()) {
                 String best = null;
                 int bestCount = 0;
@@ -1147,17 +1168,13 @@ public class BatchExtractionManager {
             return kept;
         }
 
-        /** 角色栏姓名对齐到卷级当事人名单的规范名：精确命中优先，其次唯一的一字之差近邻；无匹配返回 null */
+        /** 角色栏姓名对齐到卷级当事人名单的规范名：查实体注册表，不在名单内返回 null */
         private String canonicalPartyName(String name, List<String> knownParties) {
             if (knownParties.contains(name)) return name;
-            String matched = null;
-            for (String other : knownParties) {
-                // 只认等长的「一字之差」（替换），不比插入/删除，避免把名字长短不同的人并掉
-                if (other.length() != name.length() || editDistance(name, other) != 1) continue;
-                if (matched != null) return null;   // 多个近邻：裁决不了谁是正字，宁空勿错
-                matched = other;
-            }
-            return matched;
+            if (entityRegistry == null) return null;
+            String canonical = entityRegistry.canonicalOf(name);
+            // 多个近邻/平票时注册表不并，规范名即自身，此时若不在名单内按「疑似误抽」丢弃
+            return canonical != null && knownParties.contains(canonical) ? canonical : null;
         }
 
         /**
@@ -1999,6 +2016,9 @@ public class BatchExtractionManager {
                     // 逐页版面标题块数量（l0.pt label=10，与印章检测共用同一次推理）：
                     // 分件层判「件首」的强证据，与题名置信度联合使用（见 TitleSplitter.split 重载）
                     List<Integer> pageTitleRegions = new ArrayList<>();
+                    // 逐页证据清单解析结果（grounding 专用，非清单页为 null）：与 unit.pages 对齐，
+                    // 供分件融合层把「举证材料叠」按清单逐份定件名与边界（extraction.evidenceListSplit）
+                    List<AimpLlmClient.EvidenceList> pageEvidenceLists = new ArrayList<>();
                     int unitFailedPages = 0;
                     if (isPageIndependent(task)) {
                         // 页间彼此独立（不传页间上下文）的档案按 PAGE_CONCURRENCY 路并发提交：诉讼档案
@@ -2033,6 +2053,7 @@ public class BatchExtractionManager {
                             pageSkipped.add(ok && r.skipped);
                             pageTypes.add(ok && r.pageType != null ? r.pageType : "");
                             pageTitleRegions.add(ok ? r.titleRegionCount : 0);
+                            pageEvidenceLists.add(ok ? r.evidenceList : null);
                             if (ok) task.recordPageType(unit.path, pageNo, r.pageType, r.skipped);
                             // processedPages 已在并发过程中按批累加，此处不重复计数
                         }
@@ -2087,6 +2108,7 @@ public class BatchExtractionManager {
                             pageSkipped.add(r.success && r.skipped);
                             pageTypes.add(r.success && r.pageType != null ? r.pageType : "");
                             pageTitleRegions.add(r.success ? r.titleRegionCount : 0);
+                            pageEvidenceLists.add(r.success ? r.evidenceList : null);
                             if (r.success) task.recordPageType(unit.path, i + 1, r.pageType, r.skipped);
                             task.processedPages++;
                             task.persistProgress();
@@ -2347,6 +2369,11 @@ public class BatchExtractionManager {
                         // 在卷内条目范围内，漏掉只会让页既不进条目、又拿不到件级归并。
                         if (litigationArchive && !itemIndexes.isEmpty()) {
                             appendUncoveredItemPages(pieces, itemIndexes, unit);
+                            // 页级文种变化点切开：grounding 降级为规则分件时只按题名相似度，
+                            // 无抬头证照页（结婚证/身份证/营业执照…）题名为空，会与前后同类页
+                            // 并成一件（实测 AH01 结婚证被并进居民身份证）。这里按 doc_type
+                            // 变化插边界，切出的新件题名留空，由下面的 applyDocTypeTitles 用文种补齐。
+                            splitPiecesAtDocTypeChanges(pieces, itemIndexes, pageValues, pageTypes, titles, unit);
                             // 件题名按编目口径清洗（只动尾部：纯数字角标、尾部括号补注）。
                             // 此时分件边界已定，清洗只改输出题名，不再回头影响并件判断。
                             cleanPieceTitles(pieces);
@@ -2365,7 +2392,19 @@ public class BatchExtractionManager {
                                 composePartyTitles(pieces, unit, itemIndexes, itemParties,
                                         firstPartyRoles(pageValues));
                             }
+                            // 证照卡面栏位（「持证人 吴敏」）不是可输出题名：件首页 doc_type
+                            // 缺失或 AIMP 已按别名给出规范文种时（level4Title=结婚证），
+                            // 题名以规范文种为准，避免「持证人」落到结果表。
+                            applyFormFieldTitles(pieces);
                         }
+                        // 证据清单引导的「举证材料叠」分件（grounding 专用，默认关闭）：
+                        // 清单给出「证据名称 + 页数」，与页级 title/doc_type 比对来校正顺序与边界；
+                        // 门控不通过（页数不闭合/既有件跨界/对齐分过低）时原样保留，零劣化。
+                        if (litigationArchive && ExtractionConfigStore.getBoolean(
+                                "extraction.evidenceListSplit", false)) {
+                            pieces = applyEvidenceListSplit(pieces, unit, pageEvidenceLists, titles, pageValues);
+                        }
+
                         // 审级取卷级多数票：上诉需附一审判决书、上诉案件移送函等前审材料，
                         // 卷内会同时出现两类案号，逐页推断会被前审材料拉成"一审"
                         String volumeTrialLevel = litigationArchive ? majorityTrialLevel(pageValues) : null;
@@ -2915,6 +2954,14 @@ public class BatchExtractionManager {
     private static final String[] NON_ITEM_KEYWORDS = {
             "备考表", "证物袋", "卷底", "封底", "卷宗封面", "案卷封面", "卷内目录"};
 
+    /** 页级 doc_type 判为卷宗结构页（封面/封底/卷内目录/备考表/证物袋/卷底）。 */
+    private static boolean isNonItemDocType(List<Map<String, String>> pageValues, int index) {
+        if (pageValues == null || index < 0 || index >= pageValues.size()) return false;
+        Map<String, String> vals = pageValues.get(index);
+        if (vals == null) return false;
+        return isNonItemPiece(vals.get("doc_type"));
+    }
+
     private static boolean isNonItemPiece(String title) {
         if (title == null) {
             return false;
@@ -2953,6 +3000,10 @@ public class BatchExtractionManager {
         for (int i = 0; i < unit.pages.size(); i++) {
             if (unit.numberedPages && i < unit.pageNos.size() && unit.pageNos.get(i) == null) continue;
             if (i < titles.size() && isNonItemPiece(titles.get(i))) continue;
+            // 页级题名常读不出结构页（封面只印「人民法院／民事卷宗／正卷」，或整页无标题），
+            // 但 grounding 派生的 doc_type 能判成「卷宗封面/封底/卷内目录/备考表」。
+            // 只看 title 时封面页会漏排，被并入下一件（AH01 实测封面并进「民事起诉状」）。
+            if (isNonItemDocType(pageValues, i)) continue;
             indexes.add(i);
         }
         if (indexes.size() <= 1) return indexes;
@@ -3113,12 +3164,40 @@ public class BatchExtractionManager {
         String raw = firstPartyRoles(pageValues);
         if (raw == null) return null;
         try {
+            // 先建卷级实体注册表：观察值 = 各页角色栏姓名 + 各页责任者。
+            // 证照（营业执照等）责任者只在页级出现，与封面名单的一字之差靠这里归并，
+            // AIMP 判方别时就能认得出来（FJ01「闽建／间建」实测）。
+            Map<String, Integer> counts = new LinkedHashMap<>();
+            Map<String, Set<Integer>> occurrences = new LinkedHashMap<>();
+            Set<String> authoritative = new LinkedHashSet<>();
+            if (pageValues != null) {
+                for (int idx = 0; idx < pageValues.size(); idx++) {
+                    Map<String, String> values = pageValues.get(idx);
+                    if (values == null) continue;
+                    String roles = values.get("party_roles");
+                    if (roles != null && !roles.trim().isEmpty()) {
+                        for (List<String> names : VolumeSummary.parsePartyRoles(roles).values()) {
+                            for (String name : names) {
+                                collectObservation(counts, occurrences, name, idx, 1);
+                            }
+                        }
+                    }
+                    // 证照/文书印面责任者比封面名单可信，权重 2（平票时由它定规范名）
+                    String responsible = values.get("responsible_party");
+                    collectObservation(counts, occurrences, responsible, idx, 2);
+                    if (responsible != null && !responsible.trim().isEmpty()) {
+                        authoritative.add(responsible.trim());
+                    }
+                }
+            }
+            VolumeEntityRegistry registry = VolumeEntityRegistry.build(counts, occurrences, authoritative);
+
             JsonNode root = mapper.readTree(raw);
             if (root == null || !root.isObject()) return raw;
             ObjectNode out = mapper.createObjectNode();
-            mergeRoleNames(root, out, "原告", PLAINTIFF_ROLE_ORDER);
-            mergeRoleNames(root, out, "被告", DEFENDANT_ROLE_ORDER);
-            mergeRoleNames(root, out, "第三人", THIRD_ROLE_ORDER);
+            mergeRoleNames(root, out, "原告", PLAINTIFF_ROLE_ORDER, registry);
+            mergeRoleNames(root, out, "被告", DEFENDANT_ROLE_ORDER, registry);
+            mergeRoleNames(root, out, "第三人", THIRD_ROLE_ORDER, registry);
             // 三方之外的角色原样保留：AIMP 只按名单成员名认方别，多余键不参与归桶，
             // 但保留可避免影响其它按角色名做的判定。
             java.util.Iterator<Map.Entry<String, JsonNode>> it = root.fields();
@@ -3131,6 +3210,17 @@ public class BatchExtractionManager {
                 }
                 out.set(role, e.getValue());
             }
+            // 别名表下传：AIMP 先按 aliases 把页级责任者映射到规范名，再与方别名单比较，
+            // 不在 AIMP 里再写一套编辑距离规则。
+            if (registry.hasAliases()) {
+                ArrayNode entities = out.putArray("entities");
+                for (VolumeEntityRegistry.Entity entity : registry.entities()) {
+                    ObjectNode item = entities.addObject();
+                    item.put("name", entity.canonical);
+                    ArrayNode aliases = item.putArray("aliases");
+                    for (String alias : entity.aliases) aliases.add(alias);
+                }
+            }
             return mapper.writeValueAsString(out);
         } catch (Exception e) {
             logger.debug("卷级当事人名单归一失败，沿用原值：{}", e.toString());
@@ -3138,9 +3228,18 @@ public class BatchExtractionManager {
         }
     }
 
-    /** 把 order 里各角色名下的姓名合并去重后写入 target 键（保持出现顺序）。 */
+    private static void collectObservation(Map<String, Integer> counts,
+                                           Map<String, Set<Integer>> occurrences,
+                                           String name, int page, int weight) {
+        if (name == null || name.trim().isEmpty()) return;
+        String key = name.trim();
+        counts.merge(key, Math.max(1, weight), Integer::sum);
+        occurrences.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(page);
+    }
+
+    /** 把 order 里各角色名下的姓名合并去重后写入 target 键（保持出现顺序，按注册表取规范名）。 */
     private static void mergeRoleNames(JsonNode root, ObjectNode out, String target,
-                                       List<String> order) {
+                                       List<String> order, VolumeEntityRegistry registry) {
         java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>();
         JsonNode existing = out.get(target);
         if (existing != null && existing.isArray()) {
@@ -3151,7 +3250,9 @@ public class BatchExtractionManager {
             if (arr == null || !arr.isArray()) continue;
             for (JsonNode n : arr) {
                 String name = n.asText("").trim();
-                if (!name.isEmpty()) names.add(name);
+                if (name.isEmpty()) continue;
+                String canonical = registry == null ? name : registry.canonicalOf(name);
+                if (canonical != null && !canonical.isEmpty()) names.add(canonical);
             }
         }
         if (!names.isEmpty()) {
@@ -3257,6 +3358,17 @@ public class BatchExtractionManager {
             "合计", "小计", "项目", "页码", "签字", "签名", "盖章",
             "卷内目录", "备考表", "卷底", "证物袋"));
 
+    /**
+     * 证照卡面的栏位名：页面上确实是这些字，但不是文书标题。
+     *
+     * <p>结婚证内页首行是「持证人」+姓名（第 2 行才是「登记日期」、第 3 行「结婚证字号」），
+     * 页级 doc_type 已由规则判为「结婚证」。这类件名只做**题名替换**，不参与件边界判定——
+     * 若并入 {@link #DOC_TYPE_FRAGMENT_TITLES}，无独立标题的页会被并进前一件身份证
+     * （BJ01-2026-M1-0387 实测 0016 结婚证被并入 0015 居民身份证）。</p>
+     */
+    private static final Set<String> FORM_FIELD_PIECE_TITLES = new HashSet<>(Arrays.asList(
+            "持证人"));
+
     /** 件名是否为残片（空、列名、纯数字/金额/日期角标、单字）。 */
     static boolean isFragmentTitle(String title) {
         if (title == null) return true;
@@ -3264,8 +3376,58 @@ public class BatchExtractionManager {
         if (t.isEmpty()) return true;
         if (DOC_TYPE_FRAGMENT_TITLES.contains(t)) return true;
         if (t.length() <= 1) return true;
+        // 纯符号标题（OCR 把整行标题读成「*×」「※※」这类）没有辨识度，按残片处理，
+        // 交由页级 doc_type 补题名，避免把符号当件名落表（FJ01-2026-M1-0641 件14 实测）。
+        if (!t.matches(".*[\\u4e00-\\u9fffA-Za-z0-9].*")) return true;
         if (t.matches("[0-9０-９.,，、:：\\-－/／]+")) return true;
         return t.matches("^[0-9０-９]{4}[年./／\\-][0-9０-９]{1,2}[月./／\\-][0-9０-９]{1,2}日?$");
+    }
+
+    /**
+     * 机构/主体名后缀：件首页抬头被当成题名时（「安徽天禾律师事务所」，实际文种是单字「函」），
+     * 这类件名不是文种，须由页级 doc_type 替换。
+     */
+    private static final String[] INSTITUTION_SUFFIXES = {
+            "律师事务所", "法律服务所", "事务所", "有限责任公司", "股份有限公司", "有限公司",
+            "公司", "集团", "银行", "信用社", "医院", "卫生院", "学校", "大学", "学院",
+            "中学", "小学", "幼儿园", "研究院", "研究所", "法院", "人民检察院", "检察院",
+            "公安局", "派出所", "司法局", "管理局", "委员会", "协会", "学会", "基金会",
+            "合作社", "服务中心", "中心"};
+
+    /** 文种/材料名后缀：以这些结尾的件名是材料名（「…影像检查报告单」），不得当机构名替换。 */
+    private static final String[] DOC_TYPE_SUFFIXES = {
+            "书", "状", "证", "函", "表", "单", "录", "清单", "目录", "报告", "意见", "证明",
+            "合同", "协议", "通知", "公告", "回证", "确认书", "决定", "裁定", "判决", "调解",
+            "笔录", "材料", "凭证", "发票", "收据", "明细", "记录", "照片", "说明"};
+
+    /**
+     * 件名是否为「纯机构名」：整串以机构后缀结尾，且不以任何文种后缀结尾。
+     *
+     * <p>先判文种后缀，避免误伤「合肥市第一人民医院影像检查报告单」这类含机构名的真实材料名；
+     * 只有整串就是一个机构名（抬头被当标题）时才返回 true。
+     */
+    /** 件名是否为证照卡面的栏位名（「持证人」）：只用于题名替换，不影响件边界。 */
+    static boolean isFormFieldPieceTitle(String title) {
+        if (title == null) return false;
+        String t = title.trim();
+        // OCR 常把栏位与填写内容连写（「持证人 周雅琴」），按前缀判，不能只判全等
+        for (String mark : FORM_FIELD_PIECE_TITLES) {
+            if (t.equals(mark) || t.startsWith(mark)) return true;
+        }
+        return false;
+    }
+
+    static boolean isInstitutionName(String title) {
+        if (title == null) return false;
+        String t = title.replaceAll("[\\s\\u3000]", "");
+        if (t.length() < 4) return false;
+        for (String suffix : DOC_TYPE_SUFFIXES) {
+            if (t.endsWith(suffix)) return false;
+        }
+        for (String suffix : INSTITUTION_SUFFIXES) {
+            if (t.endsWith(suffix)) return true;
+        }
+        return false;
     }
 
     /** 页级文种按编目规范名归一（与件名规范化同一张表）；未命中时只做尾部清洗。 */
@@ -3380,6 +3542,119 @@ public class BatchExtractionManager {
      * 因此本方法在 ollama 链路下是空操作，既有件名逐字节不变。领域包兜底类
      * 「其他材料/其他」无区分度，不参与替换。
      */
+    /** 取某页的页级文种；空、「其他材料」「其他」视为无文种。 */
+    private static String docTypeAt(List<Map<String, String>> pageValues, int index) {
+        if (pageValues == null || index < 0 || index >= pageValues.size()) return "";
+        Map<String, String> vals = pageValues.get(index);
+        if (vals == null) return "";
+        String dt = trimToNull(vals.get("doc_type"));
+        if (dt == null || "其他材料".equals(dt) || "其他".equals(dt)) return "";
+        return dt;
+    }
+
+    /**
+     * 按页级文种变化在件内切分。
+     *
+     * <p>grounding 链路降级为规则分件（{@link TitleSplitter#split}）时只看题名相似度：
+     * 无抬头证照页（结婚证、身份证、营业执照…）题名为空或只是机构抬头，会与前后同类页
+     * 并成一件。这里在「具体文种发生变化」的页插入边界，切出的后段题名留空，
+     * 由 {@link #applyDocTypeTitles} 用页级文种补齐；不影响已有件的首尾与顺序。
+     */
+    static void splitPiecesAtDocTypeChanges(List<TitleSplitter.Piece> pieces,
+                                            List<Integer> itemIndexes,
+                                            List<Map<String, String>> pageValues,
+                                            List<String> pageTypes,
+                                            List<String> titles,
+                                            UnitScanner.Volume unit) {
+        if (pieces == null || pieces.isEmpty() || pageValues == null || itemIndexes == null) return;
+        TreeSet<Integer> boundaries = new TreeSet<>();
+        String prev = "";
+        for (int idx : itemIndexes) {
+            // 只有「可能是新件首页」的页才能作为文种变化边界。落款/续页/附件页即使被派生
+            // 出别的 doc_type（起诉状末页正文提到「出生医学证明」→ doc_type=出生医学证明），
+            // 也不能切件，否则起诉状的第 4 页会被切成独立件（AH01-2026-M1-0298 实测）。
+            if (!isBoundaryEligiblePage(pageTypes, titles, idx)) continue;
+            String dt = docTypeAt(pageValues, idx);
+            if (dt.isEmpty()) continue;
+            if (!prev.isEmpty() && !dt.equals(prev)) boundaries.add(idx + 1);
+            prev = dt;
+        }
+        if (boundaries.isEmpty()) return;
+        List<TitleSplitter.Piece> out = new ArrayList<>();
+        for (TitleSplitter.Piece p : pieces) {
+            List<Integer> cuts = new ArrayList<>();
+            for (int b : boundaries) {
+                if (b > p.startPage && b <= p.endPage) cuts.add(b);
+            }
+            if (cuts.isEmpty()) {
+                out.add(p);
+                continue;
+            }
+            int cursor = p.startPage;
+            boolean first = true;
+            for (int cut : cuts) {
+                out.add(copyPieceRange(p, cursor, cut - 1, unit, first));
+                cursor = cut;
+                first = false;
+            }
+            out.add(copyPieceRange(p, cursor, p.endPage, unit, false));
+        }
+        if (out.size() != pieces.size()) {
+            pieces.clear();
+            pieces.addAll(out);
+        }
+    }
+
+    /** 该页能否作为「新件」的起点（文种变化切件的边界候选）。 */
+    private static boolean isBoundaryEligiblePage(List<String> pageTypes, List<String> titles, int idx) {
+        String type = idx < pageTypes.size() && pageTypes.get(idx) != null
+                ? pageTypes.get(idx).trim() : "";
+        if (type.contains("signature") || type.contains("continuation") || type.contains("tail")
+                || type.contains("attachment") || type.contains("short_text")
+                || type.contains("blank")) {
+            return false;
+        }
+        String title = idx < titles.size() ? titles.get(idx) : null;
+        return !TitleSplitter.isAttachmentHeading(title);
+    }
+
+    /** 复制件区间；keepTitle=false 的新段题名留空，交给页级文种补齐。 */
+    private static TitleSplitter.Piece copyPieceRange(TitleSplitter.Piece src, int start, int end,
+                                                      UnitScanner.Volume unit, boolean keepTitle) {
+        TitleSplitter.Piece p = new TitleSplitter.Piece();
+        p.startPage = start;
+        p.endPage = end;
+        p.title = keepTitle ? src.title : "";
+        p.level4Title = keepTitle ? src.level4Title : "";
+        // 材料类别随件继承：切件只发生在文种变化点，新段与源件同属一个材料类别
+        // （送达回证+EMS 详情单、身份证明材料里的营业执照、鉴定意见书续页）。
+        // 不继承会让切出的新件 level3Title 为空（FJ01 营业执照/鉴定意见书/0088
+        // 送达回证实测）；题名仍是空的，四级题名由页级文种补齐。
+        p.level3Title = src.level3Title;
+        p.level3Source = src.level3Source;
+        p.partySide = src.partySide;
+        p.partyName = src.partyName;
+        p.startPageNo = pageNoAt(unit, start - 1);
+        p.endPageNo = pageNoAt(unit, end - 1);
+        return p;
+    }
+
+    /**
+     * 证照卡面栏位题名的兜底：页级 doc_type 没抽到、但 AIMP 已按别名给出规范四级题名时，
+     * 题名改用四级题名（结婚证内页首行是「持证人」+姓名，不是文书标题）。
+     * 只在题名本身是栏位名时生效，不影响正常纸面标题。
+     */
+    private static void applyFormFieldTitles(List<TitleSplitter.Piece> pieces) {
+        if (pieces == null) return;
+        for (TitleSplitter.Piece p : pieces) {
+            if (!isFormFieldPieceTitle(p.title)) continue;
+            String level4 = trimToNull(p.level4Title);
+            if (level4 != null && !isFormFieldPieceTitle(level4)) {
+                p.title = level4;
+            }
+        }
+    }
+
     private static void applyDocTypeTitles(List<TitleSplitter.Piece> pieces,
                                            UnitScanner.Volume unit,
                                            List<Integer> itemIndexes,
@@ -3399,8 +3674,10 @@ public class BatchExtractionManager {
             int i = p.startPage - 1;
             if (i >= 0 && i < docTypeByPage.size()) {
                 String docType = docTypeByPage.get(i);
-                if (!docType.isEmpty() && isFragmentTitle(p.title)) {
-                    // 只在件名是残片时补全，且补的是规范名而不是文种原文
+                if (!docType.isEmpty() && (isFragmentTitle(p.title)
+                        || isInstitutionName(p.title) || isFormFieldPieceTitle(p.title))) {
+                    // 残片（「陆拾」「账号」）、机构抬头（「安徽天禾律师事务所」，实际文种「函」）
+                    // 或证照卡面栏位（「持证人」）都不是文种，用页级 doc_type 的规范名替换
                     p.title = canonicalDocType(docType);
                 }
             }
@@ -3502,6 +3779,813 @@ public class BatchExtractionManager {
     private static Integer pageNoAt(UnitScanner.Volume unit, int index) {
         if (!unit.numberedPages || index < 0 || index >= unit.pageNos.size()) return null;
         return unit.pageNos.get(index);
+    }
+
+    // ─────────────────────── 证据清单引导的举证材料叠分件 ───────────────────────
+
+    /** 证据名称尾部噪声括注：内容为份数/页数/张数等数量，或复印件/原件等载体说明时去掉。 */
+    private static final Pattern EVIDENCE_NOISE_PAREN =
+            Pattern.compile("[（(]\\s*([^（）()]*)\\s*[）)]\\s*$");
+    private static final Pattern EVIDENCE_NOISE_TAIL =
+            Pattern.compile("[（(]?\\s*(复印件|原件|复制件|打印件|扫描件|影印件|节选|摘录)\\s*[）)]?\\s*$");
+    /** 证据名称尾部的日期（2024-06-28 / 2024.6.28 / 2024年6月28日 / OCR 丢分隔的「2014 03-25」） */
+    private static final Pattern EVIDENCE_TRAILING_DATE = Pattern.compile(
+            "\\s*[0-9]{4}\\s*[-/.年]?\\s*[0-9]{1,2}\\s*[-/.月]?\\s*[0-9]{1,2}\\s*日?\\s*$");
+    private static final Pattern EVIDENCE_TRAILING_CN_DATE = Pattern.compile(
+            "\\s*[〇零一二三四五六七八九]{4}\\s*年\\s*[〇零一二三四五六七八九十]{1,2}\\s*月"
+                    + "\\s*[〇零一二三四五六七八九十]{1,3}\\s*日\\s*$");
+    /** 「证据12」这类编号：OCR 常把它混进名称列，位置与写法都不稳定，直接全局去掉 */
+    private static final Pattern EVIDENCE_NUMBER = Pattern.compile(
+            "证据\\s*[0-9一二三四五六七八九十百]+");
+    /** 前导编号：附件N / 材料N / 纯序号「1.」 */
+    private static final Pattern EVIDENCE_LEADING_NO = Pattern.compile(
+            "^\\s*(附件|材料)\\s*[0-9一二三四五六七八九十百]+\\s*[:：.、]?\\s*");
+    private static final Pattern EVIDENCE_LEADING_DIGIT = Pattern.compile(
+            "^\\s*[0-9]{1,3}\\s*[.、:：)）]\\s*");
+    /** 残留的「号/第」与首个数字（OCR 把编号拆到名称列，如「号 证据1 借条」「1 利息结算清单」） */
+    private static final Pattern EVIDENCE_LEADING_RESIDUE = Pattern.compile(
+            "^\\s*[号第\\s.、:：]+");
+    private static final Pattern EVIDENCE_LEADING_BARE_DIGIT = Pattern.compile(
+            "^[0-9]{1,3}\\s*(?=[\\u4e00-\\u9fa5《])");
+    private static final Pattern EVIDENCE_LEADING_PARTY = Pattern.compile(
+            "^\\s*(被上诉人|上诉人|被申请人|申请人|原告|被告|第三人)\\s*");
+    private static final Pattern EVIDENCE_QUANTITY = Pattern.compile(
+            ".*[0-9一二三四五六七八九十两]+\\s*(份|笔|页|张|项|条|次|组|册|本)$");
+    private static final String[] EVIDENCE_NOISE_WORDS = {
+            "复印件", "原件", "复制件", "打印件", "扫描件", "影印件", "截图", "节选", "摘录",
+            "正本", "副本", "电子版"
+    };
+
+    /** 描述型长名称阈值：达到该字数才做「文种主干」提取；短名称（规整清单行）一律原样。 */
+    private static final int EVIDENCE_LONG_NAME = 8;
+    /** 组合名连接词：两侧都是文种词时整体保留（如「转账回单和发票」），不拆不削。 */
+    private static final String[] EVIDENCE_CONJUNCTIONS = {"及", "和", "与"};
+    /** 文种词表：用于组合名双侧判定与长名称兜底（开放表，非封闭抽屉）。 */
+    private static final String[] EVIDENCE_BREED_WORDS = {
+            "非税收入一般缴款书", "民事判决书", "民事裁定书", "民事调解书", "行政判决书",
+            "判决书", "裁定书", "调解书", "决定书", "缴款书", "确认书", "对账单",
+            "营业执照", "居民身份证", "户口簿", "结婚证", "授权委托书", "委托书",
+            "银行转账回单", "转账回单", "电子回单", "回单", "转账凭证", "支付凭证", "凭证",
+            "微信聊天记录", "聊天记录", "通话记录", "会议记录", "执行记录", "查询记录",
+            "股东会决议", "董事会决议", "决议", "会议通知", "通知", "告知书",
+            "交易明细", "明细", "清单", "台账", "台帐", "登记信息", "查询情况", "情况说明",
+            "合同", "协议", "发票", "收据", "借条", "收条", "证明", "报告", "函",
+            "申请书", "笔录", "公告", "记录"
+    };
+    /** 只剩这些泛词时不要作为文种（回退原名，宁可长也不碎）。 */
+    private static final Set<String> EVIDENCE_GENERIC_WORDS = Set.of(
+            "记录", "情况", "材料", "文件", "照片", "截图", "内容", "资料", "凭证", "说明", "信息");
+
+    /** 前导「第N笔/份/次/期/批」：如「第二笔律师代理费…」 */
+    private static final Pattern EVIDENCE_LEADING_SEQ = Pattern.compile(
+            "^\\s*第[0-9一二三四五六七八九十百]+\\s*(笔|份|次|期|批)\\s*");
+    /** 长名称清洗用：去「关于」开头、全文日期、「于/在」开头、前导主体、前导标点、尾部载体词 */
+    private static final Pattern EVIDENCE_LONG_ABOUT = Pattern.compile("^\\s*关于\\s*");
+    private static final Pattern EVIDENCE_LONG_DATE = Pattern.compile(
+            "\\s*[0-9]{4}\\s*[年.\\-]\\s*[0-9]{1,2}\\s*[月.\\-]\\s*[0-9]{1,2}\\s*日?\\s*");
+    private static final Pattern EVIDENCE_LONG_AT = Pattern.compile("^\\s*[于在]\\s*");
+    private static final Pattern EVIDENCE_LONG_SUBJECT = Pattern.compile(
+            "^\\s*(?:[某本该]\\S{0,8}?(?:公司|集团|单位|银行|法院|事务所|医院|学校|委员会)"
+                    + "|原告|被告|第三人|申请人|被申请人|上诉人|被上诉人)\\s*");
+    private static final Pattern EVIDENCE_LONG_PUNCT = Pattern.compile("^[、，,;；:\\s]+");
+    private static final Pattern EVIDENCE_LONG_CARRIER_TAIL = Pattern.compile(
+            "[（(]?\\s*(邮件|文件|资料|照片|截图|打印件|复印件|扫描件|影印件|电子版)\\s*[）)]?\\s*$");
+    private static final Pattern EVIDENCE_BOOK_TITLE = Pattern.compile("《([^《》]{1,40})》");
+
+    /**
+     * 证据清单引导的「举证材料叠」分件（grounding 专用，受 extraction.evidenceListSplit 门控）。
+     *
+     * <p>举证材料叠以一张「证据目录/证据清单」表开头，表中逐行给出证据名称与页数。
+     * 把连续的清单页视为叠的起点，按各行页数累加推出整叠页区间，再用
+     * 「清单页 1 件 + 每份证据 1 件」替换该区间内既有的件——清单是叠内唯一自带的
+     * 页数结构，定边界比页级标题信号准。</p>
+     *
+     * <p><b>零劣化门控</b>：清单页数 + Σ各行页数必须恰好覆盖既有件在同一区间的并集，
+     * 且没有既有件跨越该区间边界；任一条件不满足就原样返回，完全走既有页级逻辑。</p>
+     *
+     * @param pieces            既有分件结果（页码为卷内列表序号，1 起）
+     * @param unit              卷（提供「起止页号」所需的卷内页号）
+     * @param pageEvidenceLists 与 {@code unit.pages} 对齐的逐页清单解析结果，非清单页为 null
+     */
+    static List<TitleSplitter.Piece> applyEvidenceListSplit(List<TitleSplitter.Piece> pieces,
+                                                            UnitScanner.Volume unit,
+                                                            List<AimpLlmClient.EvidenceList> pageEvidenceLists,
+                                                            List<String> pageTitles) {
+        return applyEvidenceListSplit(pieces, unit, pageEvidenceLists, pageTitles, null);
+    }
+
+    static List<TitleSplitter.Piece> applyEvidenceListSplit(List<TitleSplitter.Piece> pieces,
+                                                            UnitScanner.Volume unit,
+                                                            List<AimpLlmClient.EvidenceList> pageEvidenceLists,
+                                                            List<String> pageTitles,
+                                                            List<Map<String, String>> pageValues) {
+        if (pieces == null || pieces.isEmpty() || unit == null || pageEvidenceLists == null
+                || pageEvidenceLists.isEmpty()) {
+            return pieces;
+        }
+        int pageTotal = unit.pages.size();
+        List<int[]> clusters = new ArrayList<>();                 // {startIdx, endExclusive}
+        List<List<TitleSplitter.Piece>> replacements = new ArrayList<>();
+        int i = 0;
+        while (i < pageTotal && i < pageEvidenceLists.size()) {
+            AimpLlmClient.EvidenceList list = pageEvidenceLists.get(i);
+            // 只有可信清单（行数足够 + 名称/页数表头齐全）才按清单切件，否则保留页级分件
+            if (!isUsableEvidenceList(list) || !list.trusted) {
+                i++;
+                continue;
+            }
+            int start = i;
+            int end = i;
+            List<AimpLlmClient.EvidenceRow> rows = new ArrayList<>(list.rows);
+            // 清单跨多页（续页）：相邻的清单页并入同一叠（续页会重复表头，逐页都能解析）
+            while (end + 1 < pageTotal && end + 1 < pageEvidenceLists.size()
+                    && isUsableEvidenceList(pageEvidenceLists.get(end + 1))) {
+                end++;
+                rows.addAll(pageEvidenceLists.get(end).rows);
+            }
+            i = end + 1;
+            int materialPages = 0;
+            boolean pagesOk = true;
+            for (AimpLlmClient.EvidenceRow row : rows) {
+                if (row.pageCount == null || row.pageCount <= 0) {
+                    pagesOk = false;
+                    break;
+                }
+                materialPages += row.pageCount;
+            }
+            if (!pagesOk || materialPages <= 0) continue;
+            int clusterEnd = end + 1 + materialPages;            // 0 起、不含
+            if (clusterEnd > pageTotal) continue;
+            if (!clusterAlignedWithPieces(pieces, start, clusterEnd)) continue;
+            // 清单页所在的既有件：它的方别/材料类别由 AIMP 整卷阶段按
+            // 「页级责任者 + 封面名单」判定过，作为清单件与证据件的兜底来源。
+            TitleSplitter.Piece listOwner = null;
+            for (TitleSplitter.Piece p : pieces) {
+                if (p.startPage - 1 <= start && p.endPage - 1 >= start) {
+                    listOwner = p;
+                    break;
+                }
+            }
+            List<TitleSplitter.Piece> newPieces = buildEvidencePieces(
+                    unit, start, end, list, rows, pageTitles, pageValues, listOwner);
+            if (newPieces == null || newPieces.isEmpty()) continue;   // 对齐不可信 → 保留页级分件
+            clusters.add(new int[]{start, clusterEnd});
+            replacements.add(newPieces);
+        }
+        if (clusters.isEmpty()) return pieces;
+
+        // 门控已保证区间内既有件不跨边界，直接剔除并插入新件
+        List<TitleSplitter.Piece> result = new ArrayList<>();
+        for (TitleSplitter.Piece p : pieces) {
+            int pStart = p.startPage - 1;
+            int pEnd = p.endPage - 1;
+            boolean replaced = false;
+            for (int[] c : clusters) {
+                if (pEnd >= c[0] && pStart < c[1]) {
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) result.add(p);
+        }
+        for (List<TitleSplitter.Piece> group : replacements) result.addAll(group);
+        result.sort(Comparator.comparingInt(p -> p.startPage));
+        return result;
+    }
+
+    private static boolean isUsableEvidenceList(AimpLlmClient.EvidenceList list) {
+        return list != null && list.isList && list.rows != null && !list.rows.isEmpty();
+    }
+
+    /**
+     * 既有件是否与该叠区间「恰好对齐」：区间内每个既有件都完整落在区间内（不跨界），
+     * 且首个件起于区间首、末个件止于区间末。页数与装订不符（有缝/越界）即降级。
+     */
+    private static boolean clusterAlignedWithPieces(List<TitleSplitter.Piece> pieces,
+                                                    int startIdx, int endExclusive) {
+        int minStart = Integer.MAX_VALUE;
+        int maxEnd = Integer.MIN_VALUE;
+        boolean any = false;
+        for (TitleSplitter.Piece p : pieces) {
+            int pStart = p.startPage - 1;
+            int pEnd = p.endPage - 1;
+            if (pEnd < startIdx || pStart >= endExclusive) continue;   // 不重叠
+            any = true;
+            if (pStart < startIdx || pEnd >= endExclusive) return false;  // 跨越叠边界
+            minStart = Math.min(minStart, pStart);
+            maxEnd = Math.max(maxEnd, pEnd);
+        }
+        return any && minStart == startIdx && maxEnd == endExclusive - 1;
+    }
+
+    /**
+     * 由清单生成「清单页 1 件 + 每份证据 1 件」。
+     *
+     * <p>合并优先：同文种（清洗后同名）合并为一件，不按页级标签拆细。</p>
+     * <p>对齐：用页级标题对相邻组做局部换序，纠正「清单行序 ≠ 装订序」；
+     * 页级标题覆盖不足或对齐分过低时返回 {@code null}，表示不可信、保留页级分件（零劣化）。</p>
+     */
+    private static List<TitleSplitter.Piece> buildEvidencePieces(UnitScanner.Volume unit,
+                                                                 int listStart, int listEnd,
+                                                                 AimpLlmClient.EvidenceList list,
+                                                                 List<AimpLlmClient.EvidenceRow> rows,
+                                                                 List<String> pageTitles,
+                                                                 List<Map<String, String>> pageValues,
+                                                                 TitleSplitter.Piece listOwner) {
+        // 1) 按文种合并（合并优先）：同一文种多行合成一件，总页数为各行页数之和。
+        //    同时保留该组首个清单行携带的四级题名/材料类别（AIMP 已按客户词表映射），
+        //    新建件时原样落列——否则这两个结果列会回退成题名/空值。
+        LinkedHashMap<String, Integer> groups = new LinkedHashMap<>();
+        Map<String, String> groupLevel4 = new HashMap<>();
+        for (AimpLlmClient.EvidenceRow row : rows) {
+            int pages = row.pageCount == null ? 0 : row.pageCount;
+            if (pages <= 0) continue;
+            // 清洗后不是可用文种（「*×」「5」这类 OCR 残片）时用空键占位，
+            // 待页区间确定后改用该位置的页级标题（见下方 emit 处）。
+            String name = cleanEvidenceName(row.nameRaw);
+            if (!groups.containsKey(name)) {
+                // AIMP 未命中客户词表时会把 name_raw 原样回填到 level4Title，
+                // 直接落列会把「证据4 收条 2014-11-12」这类带序号的清单名当四级题名。
+                // 与原名相同即视为「未映射」，置空后由下面的清洗名兜底。
+                String raw = row.nameRaw == null ? "" : row.nameRaw.trim();
+                String l4 = row.level4Title == null ? "" : row.level4Title.trim();
+                groupLevel4.put(name, l4.equals(raw) ? "" : l4);
+            }
+            groups.merge(name, pages, Integer::sum);
+        }
+        if (groups.isEmpty()) return null;
+
+        // 2) 用页级标题对齐组序：只在有足够标题覆盖时启用，否则保持清单首现顺序
+        List<Map.Entry<String, Integer>> ordered = new ArrayList<>(groups.entrySet());
+        int materialStart = listEnd + 1;                            // 材料首页（0 起）
+        int materialPages = 0;
+        for (Integer pages : groups.values()) materialPages += pages;
+        int titled = 0;
+        for (int k = materialStart; k < materialStart + materialPages; k++) {
+            if (pageTitles != null && k >= 0 && k < pageTitles.size()
+                    && pageTitles.get(k) != null && !pageTitles.get(k).trim().isEmpty()) {
+                titled++;
+            }
+        }
+        double coverage = materialPages <= 0 ? 0.0 : titled / (double) materialPages;
+        if (pageTitles != null && coverage >= 0.4) {
+            alignEvidenceGroups(ordered, pageTitles, materialStart);
+            if (alignmentScore(ordered, pageTitles, materialStart) < 0.30) {
+                return null;                                        // 页级标签对不上 → 降级
+            }
+        }
+
+        // 3) 按最终组序生成连续页区间
+        //    清单内材料的材料类别统一落「X举证材料」（2026-12-02 用户裁定，覆盖早间
+        //    「只搬清单行映射、未映射留空」）：清单里的材料本身就是该方的举证材料，
+        //    清单行自带的具体类别（公积金缴存明细/出生医学证明等）不再用于清单内件，
+        //    否则同一叠举证材料会被拆成多个类别。方别取清单标题或所属件，判不出则留空。
+        String ownerSide = listOwner == null ? null : listOwner.partySide;
+        if (ownerSide == null && listOwner != null) {
+            // 所属件由「身份证等 + 清单页」并成一件时，AIMP 常只给出带方别前缀的
+            // 材料类别（「原告身份证明、授权委托书…」）而 partySide 为空；从类别前缀
+            // 取方别仍属 AIMP 的判定结果，不是凭空猜。
+            ownerSide = sideFromCategory(listOwner.level3Title);
+        }
+        String side = evidenceSideOf(list.title);
+        if (side == null) {
+            // 标题只写「证据目录」时，用清单页「提交人：原告/被告」栏解析出的方别兜底
+            side = evidenceSideOf(list.party);
+        }
+        // 卷级当事人名单：用于「责任者 → 当事人」比对。必须汇总全卷 party_roles，
+        // 不能只看封面——封面常漏人（HN02 被告公司在封面缺失，只在判决书/答辩状角色栏出现）。
+        Map<String, List<String>> roles = aggregatedPartyRoleMap(pageValues);
+        if (side == null && !roles.isEmpty()) {
+            Map<String, String> listValues = pageValues != null && listStart >= 0
+                    && listStart < pageValues.size() ? pageValues.get(listStart) : null;
+            side = sideOfResponsibleParty(
+                    listValues == null ? null : listValues.get("responsible_party"), roles);
+        }
+        if (side == null && !roles.isEmpty()) {
+            // 清单页责任者 OCR 出错、或同时命中多个角色时，用材料页责任者众数兜底；
+            // 众数比相邻件更可靠，故排在 ownerSide 之前。平票或都未命中才留空。
+            side = sideByResponsiblePartyMode(pageValues, listEnd + 1, materialPages, roles);
+        }
+        if (side == null) side = ownerSide;
+        String sideLevel3 = evidenceMaterialCategory(side);
+        List<TitleSplitter.Piece> out = new ArrayList<>();
+        TitleSplitter.Piece listPiece = new TitleSplitter.Piece();
+        listPiece.startPage = listStart + 1;
+        listPiece.endPage = listEnd + 1;
+        listPiece.title = normalizeEvidenceListTitle(list.title);
+        // 清单页自身的四级题名/材料类别（AIMP 按客户词表给；缺失才回退「证据清单」/方别类别）
+        listPiece.level4Title = list.level4Title == null || list.level4Title.trim().isEmpty()
+                ? "证据清单" : list.level4Title.trim();
+        String listLevel3 = list.level3Title == null ? "" : list.level3Title;
+        listPiece.level3Title = listLevel3.trim().isEmpty() ? sideLevel3 : listLevel3;
+        listPiece.startPageNo = pageNoAt(unit, listStart);
+        listPiece.endPageNo = pageNoAt(unit, listEnd);
+        applyEvidenceParty(listPiece, list.title);
+        if (listPiece.partySide == null) listPiece.partySide = side;
+        out.add(listPiece);
+
+        int cursor = materialStart;
+        for (Map.Entry<String, Integer> e : ordered) {
+            int pages = e.getValue();
+            TitleSplitter.Piece p = new TitleSplitter.Piece();
+            p.startPage = cursor + 1;
+            p.endPage = cursor + pages;
+            // 题名：可信纸面标题 > 清单行名 > 该页页级文种。清单行名也不可用时留空，
+            // 绝不写「材料」这类臆造名（HN02-2026-M1-0175 页 55「材料」实测）。
+            String paperTitle = firstUsablePageTitle(pageTitles, cursor, pages);
+            String groupKey = e.getKey() == null ? "" : e.getKey().trim();
+            p.title = !paperTitle.isEmpty() ? paperTitle
+                    : (!groupKey.isEmpty() ? groupKey : docTypeAt(pageValues, cursor));
+            p.title = TitleSplitter.normalizeTraditional(p.title);
+            // 四级题名/材料类别只搬清单行映射；清单未列出的一律留空，不做二次归类
+            // （2026-12-02 用户口径：清单内的文种不再重新匹配材料类别）。
+            String l4 = groupLevel4.get(e.getKey());
+            p.level4Title = l4 == null ? "" : l4.trim();
+            if (p.level4Title.isEmpty() && !groupKey.isEmpty()) p.level4Title = groupKey;
+            p.level3Title = sideLevel3;
+            p.startPageNo = pageNoAt(unit, cursor);
+            p.endPageNo = pageNoAt(unit, cursor + pages - 1);
+            applyEvidenceParty(p, list.title);
+            if (p.partySide == null) p.partySide = side;
+            out.add(p);
+            cursor += pages;
+        }
+        return out;
+    }
+
+    /** 对相邻证据组做局部换序，使「组名」更贴合其页区间的页级标题（冒泡至稳定）。 */
+    private static void alignEvidenceGroups(List<Map.Entry<String, Integer>> groups,
+                                            List<String> titles, int start) {
+        int n = groups.size();
+        for (int pass = 0; pass < n; pass++) {
+            boolean changed = false;
+            int prefix = start;
+            for (int i = 0; i + 1 < n; i++) {
+                int li = groups.get(i).getValue();
+                int lj = groups.get(i + 1).getValue();
+                double orig = segmentScore(groups.get(i).getKey(), titles, prefix, li)
+                        + segmentScore(groups.get(i + 1).getKey(), titles, prefix + li, lj);
+                double swapped = segmentScore(groups.get(i + 1).getKey(), titles, prefix, lj)
+                        + segmentScore(groups.get(i).getKey(), titles, prefix + lj, li);
+                if (swapped > orig + 0.25) {                          // 仅明显更优才换序
+                    Collections.swap(groups, i, i + 1);
+                    changed = true;
+                }
+                prefix += groups.get(i).getValue();
+            }
+            if (!changed) break;
+        }
+    }
+
+    private static double alignmentScore(List<Map.Entry<String, Integer>> groups,
+                                         List<String> titles, int start) {
+        if (groups.isEmpty()) return 0.0;
+        double sum = 0.0;
+        int cursor = start;
+        for (Map.Entry<String, Integer> e : groups) {
+            sum += segmentScore(e.getKey(), titles, cursor, e.getValue());
+            cursor += e.getValue();
+        }
+        return sum / groups.size();
+    }
+
+    /** 一个组名与其页区间内页级标题的平均相似度；无标题页不计入。 */
+    private static double segmentScore(String group, List<String> titles, int start, int len) {
+        if (len <= 0 || titles == null) return 0.0;
+        double sum = 0.0;
+        int n = 0;
+        for (int k = start; k < start + len; k++) {
+            String title = k >= 0 && k < titles.size() ? titles.get(k) : "";
+            if (title == null || title.trim().isEmpty()) continue;
+            sum += evidenceLabelScore(group, title);
+            n++;
+        }
+        return n == 0 ? 0.0 : sum / n;
+    }
+
+    private static final Pattern EVIDENCE_LABEL_NOISE =
+            Pattern.compile("[\\s\\u3000（）()【】\\[\\]、，,。.;；:：]");
+
+    /** 组名与页级标题的相似度：含则高，否则按去重字符 Dice 系数（上限 0.8）。 */
+    private static double evidenceLabelScore(String group, String pageTitle) {
+        String a = EVIDENCE_LABEL_NOISE.matcher(group == null ? "" : group).replaceAll("");
+        String b = EVIDENCE_LABEL_NOISE.matcher(pageTitle == null ? "" : pageTitle).replaceAll("");
+        if (a.isEmpty() || b.isEmpty()) return 0.0;
+        if (a.equals(b)) return 1.0;
+        if (a.contains(b) || b.contains(a)) return 0.9;
+        Set<Character> sa = new HashSet<>();
+        Set<Character> sb = new HashSet<>();
+        for (char c : a.toCharArray()) sa.add(c);
+        for (char c : b.toCharArray()) sb.add(c);
+        if (sa.isEmpty() || sb.isEmpty()) return 0.0;
+        int inter = 0;
+        for (char c : sa) if (sb.contains(c)) inter++;
+        return 0.8 * 2.0 * inter / (sa.size() + sb.size());
+    }
+
+    /**
+     * 证据名称清洗：只保留文种主干，去掉前导编号、尾部日期与份数/载体类噪声后缀。
+     * 例：``借条 2013-04-18`` → ``借条``；``银行转账回单（11 笔）`` → ``银行转账回单``；
+     * ``原告账户交易明细`` → ``账户交易明细``（方别另列、不拼进题名）。
+     */
+    static String cleanEvidenceName(String raw) {
+        if (raw == null) return "";
+        // 证据清单截图的 OCR 常把「学/医」识别成繁体（「出生医學证明」）；清单展开发生在
+        // cleanPieceTitles 之后，必须在本路径单独繁转简，否则繁体名会绕过件题名清洗落表。
+        String s = TitleSplitter.normalizeTraditional(raw).replace('\u3000', ' ').trim();
+        if (s.isEmpty()) return "";
+        // 「证据12」编号位置不稳（可能整体在名称列、也可能被 OCR 拆开），全局去掉
+        s = EVIDENCE_NUMBER.matcher(s).replaceFirst("");
+        s = EVIDENCE_LEADING_NO.matcher(s).replaceFirst("");
+        s = EVIDENCE_LEADING_DIGIT.matcher(s).replaceFirst("");
+        // 前导「第二笔/第三份」必须在「去残留第」之前，否则「第」会被先吃掉
+        s = EVIDENCE_LEADING_SEQ.matcher(s).replaceFirst("");
+        s = EVIDENCE_TRAILING_DATE.matcher(s).replaceFirst("");
+        s = EVIDENCE_TRAILING_CN_DATE.matcher(s).replaceFirst("");
+        // 循环剥离尾部噪声括注（支持「（复印件）（共3页）」这类连续括注）
+        while (true) {
+            Matcher m = EVIDENCE_NOISE_PAREN.matcher(s);
+            if (!m.find()) break;
+            if (!isEvidenceNoiseParen(m.group(1).trim())) break;
+            s = s.substring(0, m.start()).trim();
+        }
+        Matcher tail = EVIDENCE_NOISE_TAIL.matcher(s);
+        s = tail.replaceFirst("").trim();
+        // 去残留的编号片段（「号」「第」「:」）与紧跟中文的裸数字（「1利息结算清单」）
+        s = EVIDENCE_LEADING_RESIDUE.matcher(s).replaceFirst("");
+        s = EVIDENCE_LEADING_BARE_DIGIT.matcher(s).replaceFirst("");
+        s = EVIDENCE_LEADING_PARTY.matcher(s).replaceFirst("");
+        // 前导书名号（「《借条》」「《律师函》及邮寄凭证」）只是引用符号，去掉；
+        // 内嵌的《》保留给长名称提取（「…号《民事判决》」靠它取书名并补全为「民事判决书」）
+        if (s.startsWith("《")) {
+            s = s.replace("《", "").replace("》", "");
+        }
+        s = s.replace("台帐", "台账");
+        s = s.replaceAll("\\s+", "").trim();
+        if (s.isEmpty()) return s;
+        // 微信截图优先归并：尾部括注/标题常是聊天对象或群名，不能被当成「保留型括注」
+        s = normalizeWechatEvidence(s);
+        // 组合名 / 保留型括注：语义本身有意义，整体保留，不进入长名称提取
+        if (isCompositeEvidenceName(s) || hasKeptParen(s)) return s;
+        // 描述型长名称：提取文种主干（去主体/日期/定语），短名称不受影响
+        if (s.length() >= EVIDENCE_LONG_NAME) {
+            String breed = extractLongEvidenceBreed(s);
+            if (breed != null && !breed.isEmpty()) s = breed;
+        }
+        // 归一后再检查一次：提取出的「微信群记录」等仍应归并
+        s = normalizeWechatEvidence(s);
+        // 清洗后只剩符号/数字（「*×」「5」「——」）的不是文种，判无效由调用方兜底
+        if (!isUsableEvidenceName(s)) return "";
+        return s.trim();
+    }
+
+    /** 名称是否可用作文种：至少 2 个字符且含中文（排除「*×」「5」这类 OCR 残片）。 */
+    private static boolean isUsableEvidenceName(String s) {
+        if (s == null) return false;
+        String t = s.replaceAll("\\s+", "");
+        if (t.length() < 2) return false;
+        for (char c : t.toCharArray()) {
+            if (c >= '\u4e00' && c <= '\u9fff') return true;
+        }
+        return false;
+    }
+
+    /** 经过括注剥离后仍有尾部括注 = 保留型括注（如「催收记录（短信、微信、通话）」）。 */
+    private static boolean hasKeptParen(String s) {
+        return EVIDENCE_NOISE_PAREN.matcher(s).find();
+    }
+
+    /** 组合名：含「及/和/与」，且左侧以文种词结尾、右侧含文种词 → 整体保留。 */
+    private static boolean isCompositeEvidenceName(String s) {
+        for (String conj : EVIDENCE_CONJUNCTIONS) {
+            int idx = s.indexOf(conj);
+            while (idx > 0 && idx < s.length() - 1) {
+                if (endsWithBreed(s.substring(0, idx)) && containsBreed(s.substring(idx + 1))) {
+                    return true;
+                }
+                idx = s.indexOf(conj, idx + 1);
+            }
+        }
+        return false;
+    }
+
+    private static boolean endsWithBreed(String text) {
+        for (String word : EVIDENCE_BREED_WORDS) {
+            if (text.endsWith(word)) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsBreed(String text) {
+        for (String word : EVIDENCE_BREED_WORDS) {
+            if (text.contains(word)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 描述型长名称 → 文种主干。依次：去「第N笔」/「关于」/全文日期/「于」开头 →
+     * 《…》取书名并补全 → 去前导主体 → 取最后一个「的」之后 → 取第一个顿号/「以及」前 →
+     * 去尾部载体词。结果只有泛词（记录/情况…）时回退原名，宁可长也不碎。
+     */
+    private static String extractLongEvidenceBreed(String s) {
+        String base = EVIDENCE_LEADING_SEQ.matcher(s).replaceFirst("");
+        base = EVIDENCE_LONG_ABOUT.matcher(base).replaceFirst("");
+        base = EVIDENCE_LONG_DATE.matcher(base).replaceAll("");
+        base = EVIDENCE_LONG_AT.matcher(base).replaceFirst("");
+        base = base.replaceAll("\\s+", "").trim();
+        if (base.isEmpty()) return s;
+
+        Matcher book = EVIDENCE_BOOK_TITLE.matcher(base);
+        if (book.find()) return completeBookTitle(book.group(1).trim());
+
+        String t = EVIDENCE_LONG_SUBJECT.matcher(base).replaceFirst("");
+        t = EVIDENCE_LONG_PUNCT.matcher(t).replaceFirst("").trim();
+        if (t.isEmpty()) return base;
+
+        int lastDe = t.lastIndexOf('的');
+        String tail = (lastDe >= 0 && lastDe < t.length() - 1) ? t.substring(lastDe + 1) : t;
+        for (String sep : new String[]{"以及", "、", "，"}) {
+            int i = tail.indexOf(sep);
+            if (i > 0) tail = tail.substring(0, i);
+        }
+        tail = EVIDENCE_LONG_CARRIER_TAIL.matcher(tail).replaceFirst("").trim();
+        if (tail.length() <= 1 || EVIDENCE_GENERIC_WORDS.contains(tail)) return base;
+        return tail;
+    }
+
+    private static String completeBookTitle(String inner) {
+        if (inner.endsWith("判决") || inner.endsWith("裁定")
+                || inner.endsWith("决定") || inner.endsWith("调解")) {
+            return inner + "书";
+        }
+        return inner;
+    }
+
+    /**
+     * 微信截图归并：含「微信」且含聊天/记录/群/截图，且不含短信/通话/顿号/支付/转账
+     * → 统一为「微信聊天记录」（去掉括注里的人名/群名）。支付类凭证不归一。
+     */
+    private static String normalizeWechatEvidence(String s) {
+        if (!s.contains("微信")) return s;
+        if (s.contains("短信") || s.contains("通话") || s.contains("、")
+                || s.contains("支付") || s.contains("转账") || s.contains("红包")) {
+            return s;
+        }
+        if (s.contains("聊天") || s.contains("记录") || s.contains("群") || s.contains("截图")) {
+            return "微信聊天记录";
+        }
+        return s;
+    }
+
+    private static boolean isEvidenceNoiseParen(String inner) {
+        if (inner.isEmpty()) return true;
+        if (EVIDENCE_QUANTITY.matcher(inner).matches()) return true;
+        for (String word : EVIDENCE_NOISE_WORDS) {
+            if (inner.contains(word)) return true;
+        }
+        return false;
+    }
+
+    /** 清单页题名归一：``原告证据目录（续）`` → ``证据目录``；缺失时兜底「证据目录」。 */
+    static String normalizeEvidenceListTitle(String title) {
+        String t = TitleSplitter.normalizeTraditional(title == null ? "" : title)
+                .replaceAll("[\\s\\u3000]", "");
+        t = t.replaceAll("[（(]\\s*续\\s*[)）]", "");
+        if (t.isEmpty()) return "证据目录";
+        if (t.contains("证据材料目录") || t.contains("证据目录") || t.contains("举证目录")) {
+            return "证据目录";
+        }
+        if (t.contains("证据材料清单") || t.contains("证据清单")) {
+            return "证据清单";
+        }
+        return t;
+    }
+
+    /** 方别由清单标题推断（方别只作属性，不拼进题名）。 */
+    private static void applyEvidenceParty(TitleSplitter.Piece piece, String listTitle) {
+        String side = evidenceSideOf(listTitle);
+        if (side != null) piece.partySide = side;
+    }
+
+    /** 从清单标题认方别；认不出返回 null。 */
+    private static String evidenceSideOf(String listTitle) {
+        String t = listTitle == null ? "" : listTitle.replaceAll("[\\s\\u3000]", "");
+        if (t.contains("被上诉人")) return "被上诉人";
+        if (t.contains("上诉人")) return "上诉人";
+        if (t.contains("被申请人")) return "被申请人";
+        if (t.contains("申请人")) return "申请人";
+        if (t.contains("原告")) return "原告";
+        if (t.contains("被告")) return "被告";
+        if (t.contains("第三人")) return "第三人";
+        return null;
+    }
+
+    /**
+     * 清单内材料的兜底三级类别：清单里的材料就是该方的举证材料。
+     * 只对客户词表存在的三方（原告/被告/第三人）成立；其他方别（上诉人/申请人…）返回空。
+     */
+    private static String evidenceMaterialCategory(String side) {
+        if ("原告".equals(side) || "被告".equals(side) || "第三人".equals(side)) {
+            return side + "举证材料";
+        }
+        return "";
+    }
+
+    /** 从 AIMP 给出的三级材料类别前缀取方别（「原告身份证明、…」→ 原告）；认不出返回 null。 */
+    private static String sideFromCategory(String level3) {
+        String t = level3 == null ? "" : level3.trim();
+        if (t.startsWith("原告")) return "原告";
+        if (t.startsWith("被告")) return "被告";
+        if (t.startsWith("第三人")) return "第三人";
+        return null;
+    }
+
+    /**
+     * 解析卷级 {@code party_roles} JSON（{@code {"原告":["吴敏"],"被告":["郑海涛"]}}）。
+     * 与 VolumeSummary 内部口径一致；用于「责任者 → 当事人名单」比对。
+     */
+    private static Map<String, List<String>> partyRoleMap(String json) {
+        Map<String, List<String>> roles = new LinkedHashMap<>();
+        if (json == null || json.trim().isEmpty()) return roles;
+        try {
+            JsonNode node = mapper.readTree(json);
+            if (node == null || !node.isObject()) return roles;
+            Iterator<Map.Entry<String, JsonNode>> it = node.fields();
+            while (it.hasNext()) {
+                Map.Entry<String, JsonNode> e = it.next();
+                String role = e.getKey() == null ? "" : e.getKey().trim();
+                JsonNode arr = e.getValue();
+                if (role.isEmpty() || arr == null || !arr.isArray()) continue;
+                List<String> names = roles.computeIfAbsent(role, k -> new ArrayList<>());
+                for (JsonNode n : arr) {
+                    String name = n.asText("").trim();
+                    if (!name.isEmpty() && !names.contains(name)) names.add(name);
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("party_roles 不是合法 JSON，已忽略: {}", json);
+        }
+        return roles;
+    }
+
+    /**
+     * 汇总全卷页级 {@code party_roles}，得到「原告/被告/第三人 → 姓名」名单。
+     *
+     * <p>证据清单分件发生在卷级汇总之前，拿不到最终列；若只看封面，封面漏掉的当事人
+     * （实测 HN02 被告公司）会导致清单方别判错。这里把每页角色栏按「页」计票：
+     * 同一姓名命中多个方别时取页数多的；平票视为歧义、不猜。
+     */
+    private static Map<String, List<String>> aggregatedPartyRoleMap(
+            List<Map<String, String>> pageValues) {
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        if (pageValues == null || pageValues.isEmpty()) return result;
+        // 姓名 → (方别 → 出现页数)
+        Map<String, Map<String, Integer>> votes = new LinkedHashMap<>();
+        for (Map<String, String> values : pageValues) {
+            if (values == null) continue;
+            String json = values.get("party_roles");
+            if (json == null || json.trim().isEmpty()) continue;
+            Map<String, List<String>> raw = partyRoleMap(json);
+            Set<String> countedOnPage = new HashSet<>();
+            for (Map.Entry<String, List<String>> e : raw.entrySet()) {
+                String bucket = partyRoleBucket(e.getKey());
+                if (bucket == null) continue;
+                for (String name : e.getValue()) {
+                    String key = bucket + "\u0000" + name;
+                    if (!countedOnPage.add(key)) continue;
+                    votes.computeIfAbsent(name, k -> new LinkedHashMap<>())
+                            .merge(bucket, 1, Integer::sum);
+                }
+            }
+        }
+        for (Map.Entry<String, Map<String, Integer>> e : votes.entrySet()) {
+            String best = null;
+            int bestCount = 0;
+            boolean tie = false;
+            for (Map.Entry<String, Integer> v : e.getValue().entrySet()) {
+                if (v.getValue() > bestCount) {
+                    best = v.getKey();
+                    bestCount = v.getValue();
+                    tie = false;
+                } else if (v.getValue() == bestCount) {
+                    tie = true;
+                }
+            }
+            if (best != null && !tie) {
+                result.computeIfAbsent(best, k -> new ArrayList<>()).add(e.getKey());
+            }
+        }
+        return result;
+    }
+
+    /** 角色名归一到客户词表的三种方别；不在任何方别顺序里的角色返回 null。 */
+    private static String partyRoleBucket(String role) {
+        if (role == null) return null;
+        String r = role.trim();
+        if (PLAINTIFF_ROLE_ORDER.contains(r)) return "原告";
+        if (DEFENDANT_ROLE_ORDER.contains(r)) return "被告";
+        if (THIRD_ROLE_ORDER.contains(r)) return "第三人";
+        return null;
+    }
+
+    /** 责任者文本拆成可比对的姓名片段（OCR 常把「姓名，单位」串在一起）。 */
+    private static List<String> responsiblePartyTokens(String text) {
+        List<String> tokens = new ArrayList<>();
+        if (text == null) return tokens;
+        for (String part : text.split("[，,、；;\\s]+")) {
+            String token = part.trim();
+            if (token.length() >= 2) tokens.add(token);
+        }
+        return tokens;
+    }
+
+    /**
+     * 责任者命中卷级当事人名单（精确或容错）→ 原告/被告/第三人。
+     * 同一姓名同时命中多个角色时返回 null（原始角色栏可能有噪声，交由件数/众数裁决）。
+     */
+    private static String sideOfResponsibleParty(String text, Map<String, List<String>> roles) {
+        if (roles == null || roles.isEmpty()) return null;
+        Set<String> matchedRoles = new LinkedHashSet<>();
+        for (String token : responsiblePartyTokens(text)) {
+            for (String role : new String[]{"原告", "被告", "第三人"}) {
+                for (String name : roles.getOrDefault(role, Collections.emptyList())) {
+                    if (samePartyName(token, name)) {
+                        matchedRoles.add(role);
+                        break;
+                    }
+                }
+            }
+        }
+        return matchedRoles.size() == 1 ? matchedRoles.iterator().next() : null;
+    }
+
+    /**
+     * 当事人名是否同一：OCR 常把公司名中的一个字认错（「闽建」→「间建」）。
+     * 短名（2–3 字人名）不放宽容错，避免「张敏/李敏」误配；4–7 字允许 1 字差异，
+     * 8 字以上长机构名允许 2 字差异。
+     */
+    private static boolean samePartyName(String a, String b) {
+        if (a == null || b == null) return false;
+        String x = a.trim();
+        String y = b.trim();
+        if (x.isEmpty() || y.isEmpty()) return false;
+        if (x.equals(y) || x.contains(y) || y.contains(x)) return true;
+        // 统一容错规则（4–7 容 1、8+ 容 2）收口在 VolumeEntityRegistry，各处不再各写一套
+        return VolumeEntityRegistry.withinTolerance(x, y);
+    }
+
+    /**
+     * 清单内材料页责任者众数 → 方别。清单页本身 OCR 出错时（「吴敏」识别成「员敏」），
+     * 证据页的责任者出现频次更稳；平票或都未命中返回 null（宁空勿错）。
+     */
+    private static String sideByResponsiblePartyMode(List<Map<String, String>> pageValues,
+                                                     int start, int pages,
+                                                     Map<String, List<String>> roles) {
+        if (pageValues == null || roles == null || roles.isEmpty()) return null;
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (int i = start; i < start + pages && i < pageValues.size(); i++) {
+            Map<String, String> values = pageValues.get(i);
+            if (values == null) continue;
+            String side = sideOfResponsibleParty(values.get("responsible_party"), roles);
+            if (side != null) counts.merge(side, 1, Integer::sum);
+        }
+        String best = null;
+        int bestCount = 0;
+        boolean tie = false;
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            if (e.getValue() > bestCount) {
+                best = e.getKey();
+                bestCount = e.getValue();
+                tie = false;
+            } else if (e.getValue() == bestCount) {
+                tie = true;
+            }
+        }
+        return tie ? null : best;
+    }
+
+    /** 在 [start, start+pages) 内取第一个可用页级标题（去空白、须是可用文种）。 */
+    private static String firstUsablePageTitle(List<String> titles, int start, int pages) {
+        if (titles == null) return "";
+        for (int k = start; k < start + pages && k < titles.size(); k++) {
+            String t = titles.get(k);
+            if (t == null) continue;
+            t = TitleSplitter.normalizeTraditional(t).replaceAll("\\s+", "");
+            if (isPlausiblePaperTitle(t)) return t;
+        }
+        return "";
+    }
+
+    /** 页级题名是否像纸面标题：排除正文残片（句读/书名号）、纯日期与两字杂串。 */
+    private static boolean isPlausiblePaperTitle(String t) {
+        if (!isUsableEvidenceName(t)) return false;
+        for (char c : "，。；：、！？《》【】".toCharArray()) {
+            if (t.indexOf(c) >= 0) return false;
+        }
+        if (t.matches("[\\d\\-/:：年月日.]+")) return false;
+        // 两字题名必须是词表文种（「借条」「传票」），否则「月二」「从未」这类正文残片会混入
+        return t.length() > 2 || endsWithBreed(t);
     }
 
     /** 分件题名清单（跳过空题名），供卷级裁决类规则使用 */
@@ -3671,12 +4755,16 @@ public class BatchExtractionManager {
         }
         put(columnModel, row, "页数", piece.pageCount());
         // 题名保留三级名（模型给出的规范条项名）；四级件名（方别+当事人+文种）另起一列，供客户模板渲染
-        put(columnModel, row, "题名", piece.title == null ? "" : piece.title);
+        // 落表前统一繁转简：各写回路径（模型题名 / 证据清单展开 / 方别合成）任一漏清洗时兜底，
+        // 避免同一文种在表里出现「出生医学证明 / 出生医學证明」两种写法。
+        put(columnModel, row, "题名", TitleSplitter.normalizeTraditional(piece.title == null ? "" : piece.title));
         ensureInnerColumn(columnModel, "四级题名");
-        put(columnModel, row, "四级题名", PartyTitleComposer.displayTitle(piece));
+        put(columnModel, row, "四级题名",
+                TitleSplitter.normalizeTraditional(PartyTitleComposer.displayTitle(piece)));
         // 三级「材料类别」：AIMP 归桶结果（客户词表口径）；空表示未给出，下游回退本地词表分类
         ensureInnerColumn(columnModel, "材料类别");
-        put(columnModel, row, "材料类别", piece.level3Title == null ? "" : piece.level3Title);
+        put(columnModel, row, "材料类别",
+                TitleSplitter.normalizeTraditional(piece.level3Title == null ? "" : piece.level3Title));
         put(columnModel, row, "责任者", responsibleParty);
         put(columnModel, row, "文号", get(values, "document_number"));
         put(columnModel, row, "成文日期", documentDate);

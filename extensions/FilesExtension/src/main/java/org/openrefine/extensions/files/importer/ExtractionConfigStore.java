@@ -37,6 +37,10 @@ public final class ExtractionConfigStore {
         // 件内四级细分（按 (文种, 责任者) 变化把合并件再切开）：默认关闭＝与改造前逐字节一致；
         // 打开后由 AIMP 在主分件之后执行，只影响法院诉讼档案。
         config.put("extraction.fourLevelPieceSplit", false);
+        // 证据清单引导的「举证材料叠」分件（AIMP 解析清单页 → OR 融合定件名与边界）：
+        // 默认关闭；仅 grounding 引擎会回传 evidence_list，打开后只在「清单页数 + Σ各行页数」
+        // 与既有件区间完全对齐时替换，否则原样保留（零劣化）。
+        config.put("extraction.evidenceListSplit", false);
         // 诉讼档案卷级分件模式（2026-11-18 新增，默认 hybrid）：
         //   llm    —— 卷级 LLM 定件边界；
         //   rule   —— 只走规则：(文种, 当事人, 对象) 三元组 + 件首门控 + 材料级合并，不调模型；

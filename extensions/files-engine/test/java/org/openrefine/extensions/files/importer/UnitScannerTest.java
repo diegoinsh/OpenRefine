@@ -30,6 +30,14 @@ public class UnitScannerTest {
         assertNull(UnitScanner.parseInternalPageNo("0000.jpg"), "零号无区分度");
         assertNull(UnitScanner.parseInternalPageNo("封面.jpg"), "无编号回退列表下标");
         assertNull(UnitScanner.parseInternalPageNo("0010-关于下达补助资金的通知.jpg"), "编号不在末尾时回退列表下标");
+        // 显式「P+页码」：mock 卷宗命名 ..._P001.jpg，3 位页码也必须解析出卷内页号，
+        // 否则整卷 numberedPages=false、回退列表下标，卷前封面占第 1 项（件从 0002 起整体后移）
+        assertEquals(UnitScanner.parseInternalPageNo(
+                "AH01-2026-M1-0298_001-民事起诉状_P001.jpg"), Integer.valueOf(1));
+        assertEquals(UnitScanner.parseInternalPageNo(
+                "AH01-2026-M1-0298_013-结婚证_P017.jpg"), Integer.valueOf(17));
+        assertNull(UnitScanner.parseInternalPageNo(
+                "AH01-2026-M1-0298_000-卷宗封面_P000.jpg"), "零号页码不作页号");
     }
 
     @Test

@@ -61,6 +61,19 @@ public class UnitScanner {
         int dot = name.lastIndexOf('.');
         if (dot > 0) name = name.substring(0, dot);
         if (name.matches(".*\\d{4}-\\d{2}$")) return null;   // 卷前材料：封面、卷内目录
+        // 显式「P+页码」：法院扫描件与 mock 卷宗常见命名（..._P001.jpg）。
+        // 此前只认末尾 4 位以上纯数字，_P001 解析为 null → 整卷回退列表下标，
+        // 卷前封面占掉第 1 项，导致全卷件页整体后移一页（件从 0002 起）。
+        java.util.regex.Matcher pm = java.util.regex.Pattern
+                .compile("(?i)(?:^|[_-])P(\\d{1,4})$").matcher(name);
+        if (pm.find()) {
+            try {
+                int no = Integer.parseInt(pm.group(1));
+                return no > 0 ? no : null;
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d{4,})$").matcher(name);
         if (!m.find()) return null;
         try {

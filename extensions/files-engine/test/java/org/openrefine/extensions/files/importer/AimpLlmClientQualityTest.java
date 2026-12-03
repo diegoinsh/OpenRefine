@@ -28,6 +28,16 @@ public class AimpLlmClientQualityTest {
         return client.parseTaskResult(node);
     }
 
+    /** 页型优先 document_status，缺失回退 page_status（同步响应里前者常为空对象）。 */
+    @Test
+    public void pageTypeFallsBackToPageStatus() throws Exception {
+        JsonNode empty = MAPPER.readTree("{\"document_status\":{},\"page_status\":{\"page_type\":\"signature_page\"}}");
+        Assert.assertEquals(AimpLlmClient.pageTypeOf(empty), "signature_page");
+        JsonNode direct = MAPPER.readTree("{\"document_status\":{\"page_type\":\"content_page\"}}");
+        Assert.assertEquals(AimpLlmClient.pageTypeOf(direct), "content_page");
+        Assert.assertEquals(AimpLlmClient.pageTypeOf(MAPPER.readTree("{}")), "");
+    }
+
     /** 多页任务结果顶层 results 保留胜出值的质量字段。 */
     @Test
     public void topLevelResultsCarryQuality() throws Exception {

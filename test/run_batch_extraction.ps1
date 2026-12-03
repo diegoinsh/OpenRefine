@@ -47,10 +47,29 @@ param(
     [string]$CustomElements = '[]',
     [bool]$DisableCache = $true,
     [int]$TimeoutMinutes = 60,
-    [int]$PollSeconds = 5
+    [int]$PollSeconds = 5,
+    # Grounding 服务地址：回归要求 --engine multi（三 adapter 生产引擎）。
+    # 旧 court-span（BIO 头）只会出单人责任者、缺文号，静默跑完整批等于白回归，故启动前自检。
+    [string]$GroundingUrl = 'http://127.0.0.1:8100',
+    [switch]$SkipEngineCheck
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 引擎自检：/ready 返回 {"status":"ready","engine":"multi-adapter"}。
+# 只要不是 multi*，立即中止并提示正确启动方式，避免用错引擎白跑回归。
+if (-not $SkipEngineCheck) {
+    try {
+        $ready = Invoke-RestMethod -Uri ($GroundingUrl.TrimEnd('/') + '/ready') -TimeoutSec 10
+    } catch {
+        throw "Grounding 服务不可达（$GroundingUrl/ready）：$($_.Exception.Message)。请用 test\start_grounding_multi.ps1 启动（multi 引擎 + doc_no 头，A 盘路径）。"
+    }
+    $eng = [string]$ready.engine
+    if ($eng -notlike 'multi*') {
+        throw "Grounding 引擎为 '$eng'，回归必须用 multi（当前是旧 court-span/BIO 头，会导致责任者只出单人、文号缺失）。请用 test\start_grounding_multi.ps1 重启。如需强制跳过自检，加 -SkipEngineCheck。"
+    }
+    Write-Host "[engine-check] grounding engine=$eng OK"
+}
 
 # 「非必选要素」两级配置（与 import-from-local-dir.js 的 OPTIONAL_ELEMENTS + EXTRA_ELEMENTS 一致）：
 #   默认勾选 2 项：密级 / 开放状态 —— 各门类界面默认带上，落在卷级 sheet

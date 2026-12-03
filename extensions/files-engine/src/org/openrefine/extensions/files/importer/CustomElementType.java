@@ -89,7 +89,6 @@ public class CustomElementType {
         for (String col : template.getColumns()) {
             fixedColumns.add(col);
         }
-        int includeCount = 0;
         for (int i = 0; i < types.size(); i++) {
             CustomElementType t = types.get(i);
             String prefix = "第" + (i + 1) + "项";
@@ -119,10 +118,10 @@ public class CustomElementType {
                 errors.add(prefix + ": key \"" + t.getKey() + "\" 重复");
                 continue;
             }
-            includeCount++;
-            if (includeCount > 10) {
-                errors.add(prefix + ": include 类型数量超过上限 10");
-            }
+            // 不再限制 include 项数：界面的 batch-config-panel 已把可选要素（固定要素 +
+            // 扩展行）全部列出，用户勾选多少就应允许提交多少。此前的 10 项上限会让
+            // 「全选」的配置直接校验失败，导致工程无法运行；重复 key、与固定列冲突等
+            // 真正的错误仍在上方逐项校验。
         }
         return errors;
     }
