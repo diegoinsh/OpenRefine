@@ -395,3 +395,90 @@ ollama 侧（生产配置）：`OLLAMA_NUM_PARALLEL=4`、flash attention、q8 KV
 - 发生过一次误提交/误回滚造成互相污染。
 
 单分支的代价是提交历史交错，回滚只能按 commit 精确摘除，不能整分支回退。
+
+---
+
+## 9.7 生成吞吐 A/B 基线测试（交接改造侧，2026-12-03）
+
+### 9.7.1 背景与假设
+
+改造侧冒烟数据：并发 1、`max_new_tokens=512` 时约 **40–44 s/页**，生成通道约 **8 tok/s**；每页在抽取之外还要生成一次 9 要素。
+
+代码核实结论：
+
+- 当前默认是 **bf16 compute**，不是 fp16——`ruyi-grounding-model/src/grounding_model/inference/shared_base.py` 的 `GM_4BIT_COMPUTE_DTYPE` 缺省 `bfloat16`，启动命令未设置该变量；
+- RTX 3060（GA106）的 bf16 为半速路径，fp16 才是原生 tensor core 全速；
+- 次要开销：`_greedy_generate` 逐 token 手写循环、每步 CPU 同步、全局锁串行、`stop` 只在解码后截断（不提前停）。
+
+**假设**：把 compute dtype 切到 fp16 即可显著提升生成吞吐；若成立，再叠加「stop 提前停 + 降上限」继续压。
+
+### 9.7.2 A/B 变量与控制条件
+
+| 项 | A 组（基线） | B 组（实验） |
+|---|---|---|
+| `GM_4BIT_COMPUTE_DTYPE` | 不设（bf16） | `fp16` |
+| 其他环境变量 | 完全相同 | 完全相同 |
+| 模型/量化/adapter | 完全相同 | 完全相同 |
+| prompt / `max_new_tokens` / `temperature` | 完全相同 | 完全相同 |
+| 服务端口 | 8100 | 8100（两组**串行**，不可同驻） |
+
+### 9.7.3 执行步骤
+
+```powershell
+# 公共环境（两组一致）
+$env:PYTHONPATH            = 'src'
+$env:GM_ARTIFACTS_ROOT     = 'A:\workshop-tmp\spec_poc'
+$env:GM_L1_ROOT            = 'A:\workshop-tmp\l1\qwen3'
+$env:GM_DOC_HEAD           = 'A:\workshop-tmp\spec_poc\head_casual13_d'
+
+# A 组：bf16 基线
+Remove-Item Env:GM_4BIT_COMPUTE_DTYPE -ErrorAction SilentlyContinue
+python -m grounding_model.service --port 8100 --engine multi
+# 等 GET /ready 返回 ready 后再测，首次加载时间不计入
+
+# B 组：fp16
+$env:GM_4BIT_COMPUTE_DTYPE = 'fp16'
+python -m grounding_model.service --port 8100 --engine multi
+```
+
+请求（两组用**同一段真实 9 要素 prompt**，从 AIMP 日志中取最近一次页面抽取的完整 prompt；先用下面的最小 prompt 验证链路）：
+
+```powershell
+$body = @{
+  prompt          = '<与 A 组完全相同的 9 要素 prompt>'
+  max_new_tokens  = 512
+  temperature     = 0
+  response_format = 'json'
+} | ConvertTo-Json -Depth 5
+$r = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8100/v1/grounding:generate' `
+     -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body))
+"elapsed_ms=$($r.elapsed_ms) chars=$($r.text.Length)"
+```
+
+每组重复 3 次取中位数，记录：`elapsed_ms`、输出字符数、是否跑满 512。
+
+> tok/s 需要生成 token 数：请改造侧在 `_greedy_generate` 返回前打印 `len(generated)`（或直接返回该值到日志），A/B 两组用同一口径；在此之前以 `elapsed_ms` 对比为准。
+
+### 9.7.4 判据
+
+| 结果 | 结论 |
+|---|---|
+| B 组 `elapsed_ms` ≤ A 组 × 0.67（提升 ≥1.5×） | fp16 成立，保留 `GM_4BIT_COMPUTE_DTYPE=fp16` 为默认，进入 9.7.5 |
+| 提升 < 1.2× | fp16 不是主因，转查内核/循环开销，不盲目改默认 |
+| B 组出现 NaN、乱码、异常输出 | 回退 bf16，记录现象，改用 `GM_ATTN_IMPL=eager` 复测一次 |
+
+目标：A 组 40–44 s/512 时，B 组期望 15–25 s/512。
+
+### 9.7.5 B 组成立后的后续项（同属改造侧）
+
+1. **stop 提前停**：解码循环内增量解码并匹配 stop，命中即 break（当前只在结束后裁剪，可能白跑大量 token）。
+2. **降上限**：9 要素兜底从 2048 降到 512；卷级分件按实际页数设。
+3. `torch.no_grad()` 换 `torch.inference_mode()`；fp16 统一后去掉每步 `hs.to(w.dtype)`。
+4. **锁优先级**：抽取请求优先，生成批次让路，避免单页生成拖住整卷。
+5. 以上完成后再做 T4 的 **batch 4 / prefix cache**，只测吞吐，不混入单请求延迟结论。
+
+### 9.7.6 结果回传
+
+- 结果写入 `benchmark/runs/YYYYMMDD-gen-ab-fp16/`（A/B 各一份 JSON + 汇总表）。
+- 回传：A/B 中位数 `elapsed_ms`、tok/s（若有）、是否跑满上限、是否保留 fp16 默认、异常现象。
+- 文件所有权按 §9.6.2：`completion.py`、`shared_base.py`、`app.py` 由对方实施；我方只读复核，不直接改。
